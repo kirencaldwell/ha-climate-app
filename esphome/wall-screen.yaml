@@ -307,6 +307,69 @@ script:
           then:
             - lvgl.widget.update: {id: mode_icon, text_color: 0xffd166}
             - lvgl.widget.update: {id: mode_label, text_color: 0xffd166}
+      - lvgl.label.update:
+          id: floor_label
+          text: !lambda 'return ws::floor_name(ws::floor_of(id(cur_room)));'
+      - if:
+          condition:
+            lambda: 'return ws::floor_of(id(cur_room)) == 1;'
+          then:
+            - lvgl.widget.update: {id: floor_label, text_color: 0xffc266}
+            - lvgl.widget.update: {id: mr_hl, bg_color: 0xffc266, border_color: 0xFFFFFF}
+            - lvgl.widget.update: {id: mr_0, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_1, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_2, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_3, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_4, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_5, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_6, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_7, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_8, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_9, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_10, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_11, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_12, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+            - lvgl.widget.update: {id: mr_13, bg_color: 0x4a3b22, border_color: 0xb08a4a}
+      - if:
+          condition:
+            lambda: 'return ws::floor_of(id(cur_room)) == 2;'
+          then:
+            - lvgl.widget.update: {id: floor_label, text_color: 0x5ff0b0}
+            - lvgl.widget.update: {id: mr_hl, bg_color: 0x5ff0b0, border_color: 0xFFFFFF}
+            - lvgl.widget.update: {id: mr_0, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_1, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_2, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_3, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_4, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_5, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_6, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_7, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_8, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_9, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_10, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_11, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_12, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+            - lvgl.widget.update: {id: mr_13, bg_color: 0x1f4a3a, border_color: 0x4fae8a}
+      - if:
+          condition:
+            lambda: 'return ws::floor_of(id(cur_room)) == 3;'
+          then:
+            - lvgl.widget.update: {id: floor_label, text_color: 0xc9a8ff}
+            - lvgl.widget.update: {id: mr_hl, bg_color: 0xc9a8ff, border_color: 0xFFFFFF}
+            - lvgl.widget.update: {id: mr_0, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_1, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_2, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_3, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_4, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_5, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_6, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_7, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_8, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_9, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_10, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_11, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_12, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
+            - lvgl.widget.update: {id: mr_13, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}
       - lvgl.widget.update:
           id: mr_0
           hidden: !lambda 'return !ws::map_rect(0, id(cur_room)).ok;'
@@ -573,6 +636,15 @@ lvgl:
                   align: CENTER
                   text_font: montserrat_28
                   text_color: 0xFFFFFF
+        - label:
+            id: floor_label
+            text: ""
+            x: 160
+            y: 62
+            width: 160
+            text_align: CENTER
+            text_font: montserrat_16
+            text_color: 0x8d99ad
         - obj:
             id: mr_0
             x: 0

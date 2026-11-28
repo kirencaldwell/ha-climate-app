@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 MIN_PRIORITY, MAX_PRIORITY = 0.1, 100.0  # a room's weight: the exchange rate between rooms' errors (was 1..5)
+FLOOR_NAMES = {1: "Basement", 2: "First floor", 3: "Second floor"}  # shown on the wall screen
 WEIGHT_LADDER = (0.5, 1, 2, 3, 4, 5, 10, 25, 100)  # the steps the wall screen offers for a weight (the card has its own copy of this)
 
 

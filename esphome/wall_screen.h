@@ -21,6 +21,7 @@ struct State {
   std::vector<Room> rooms;
   std::vector<Shape> shapes;
   std::string house;
+  std::vector<std::pair<int, std::string>> floor_names;
   std::vector<float> ladder{0.5f, 1.f, 2.f, 3.f, 4.f, 5.f, 10.f, 25.f, 100.f};
   std::vector<float> hours{1.f, 2.f, 4.f, 8.f};
   int tmin = 55, tmax = 85;
@@ -63,6 +64,9 @@ inline void parse_shapes(const std::string &text) {
       out.push_back(sh);
     }
     if (!out.empty()) S.shapes = out;
+    std::vector<std::pair<int, std::string>> names;
+    for (JsonPair kv : root["names"].as<JsonObject>()) names.push_back({atoi(kv.key().c_str()), std::string(kv.value().as<const char *>())});
+    if (!names.empty()) S.floor_names = names;
     return true;
   });
 }
@@ -108,7 +112,7 @@ inline float hours(int k) { return S.hours[k < 0 ? 0 : (k > 3 ? 3 : k)]; }
 inline float allowable(float w) { return S.ref / sqrtf(w); }
 
 // ---- mini floor plan (display only): the selected room's floor, scaled into a small box, with the selected room marked ----
-constexpr int MAP_X = 172, MAP_Y = 64, MAP_W = 136, MAP_H = 134;
+constexpr int MAP_X = 172, MAP_Y = 86, MAP_W = 136, MAP_H = 112;
 struct Rect { int x = 0, y = 0, w = 0, h = 0; bool ok = false; };
 inline int floor_of(int cur) {
   std::string id = room_id(cur);
@@ -170,5 +174,9 @@ inline View view(int cur) {
   idle = "Idle";
   if (m == "heat") idle += " (heat)"; else if (m == "cool") idle += " (cool)"; else if (m == "heat_cool" || m == "auto") idle += " (auto)";
   return {"\U000F03E6", idle.c_str(), 4};
+}
+inline std::string floor_name(int f) {
+  for (auto &p : S.floor_names) if (p.first == f) return p.second;
+  return f > 0 ? "Floor " + std::to_string(f) : std::string("");
 }
 }  // namespace ws
