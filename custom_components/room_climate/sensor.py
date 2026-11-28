@@ -79,8 +79,6 @@ class RoomSensor(SensorEntity):
         if self._kind == "hold":
             return {"hold_temperature": r.hold_temp, "hold_weight": r.hold_priority,
                     "hold_until": r.hold_until.isoformat() if r.hold_until else None}
-        if self._kind == "weight":
-            return {"allowable_error_f": round(core.allowable_error(core.room_priority(r, dt_util.now())), 2)}
         return {}
 
     async def async_added_to_hass(self) -> None:
@@ -131,8 +129,7 @@ class WallScreenSensor(SensorEntity):
             hours = [float(x) for x in str(st.screen_hold_hours).split(",") if x.strip()][:4] or [1, 2, 4, 8]
         except ValueError:
             hours = [1, 2, 4, 8]
-        cfg = {"ladder": list(core.WEIGHT_LADDER), "hours": hours, "tmin": st.screen_temp_min, "tmax": st.screen_temp_max,
-               "ref": st.allowable_ref_f}
+        cfg = {"ladder": list(core.WEIGHT_LADDER), "hours": hours, "tmin": st.screen_temp_min, "tmax": st.screen_temp_max}
         return rooms, cfg
 
     @property

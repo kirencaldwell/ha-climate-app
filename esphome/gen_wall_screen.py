@@ -278,7 +278,7 @@ font:
     id: mdi_36
     size: 36
     bpp: 4
-    glyphs: ["\U000F08C9", "\U000F05D1", "\U000F0238", "\U000F0717", "\U000F058E", "\U000F0210", "\U000F0425", "\U000F03E6", "\U000F05D6"]   # target, weight, then fire / snowflake / water / fan / power / pause / alert for the unit state
+    glyphs: ["\U000F08C9", "\U000F04CE", "\U000F0238", "\U000F0717", "\U000F058E", "\U000F0210", "\U000F0425", "\U000F03E6", "\U000F05D6"]   # target, priority (star), then fire / snowflake / water / fan / power / pause / alert for the unit state
 
 globals:
   - id: cur_room
@@ -326,231 +326,8 @@ script:
           text: !lambda |-
             int idx = id(pend_w) >= 0 ? id(pend_w) : ws::nearest_rung({pick('weight')});
             static char b[16];
-            snprintf(b, sizeof(b), "%g", ws::rung(idx));
+            snprintf(b, sizeof(b), "%d", idx + 1);          // a priority level, 1 (lowest) to n (highest)
             return b;
-      - lvgl.label.update:
-          id: allow_label
-          text: !lambda |-
-            int idx = id(pend_w) >= 0 ? id(pend_w) : ws::nearest_rung({pick('weight')});
-            static char b[24];
-            snprintf(b, sizeof(b), "\u00b1%.2g\u00b0", ws::allowable(ws::rung(idx)));
-            return b;
-      - lvgl.label.update:
-          id: mode_icon
-          text: !lambda 'return std::string(ws::view(id(cur_room)).glyph);'
-      - lvgl.label.update:
-          id: mode_label
-          text: !lambda 'return std::string(ws::view(id(cur_room)).text);'
-      - if:
-          condition:
-            lambda: 'return ws::view(id(cur_room)).cls == 0;'
-          then:
-            - lvgl.widget.update: {{id: mode_icon, text_color: 0xff9a4d}}
-            - lvgl.widget.update: {{id: mode_label, text_color: 0xff9a4d}}
-      - if:
-          condition:
-            lambda: 'return ws::view(id(cur_room)).cls == 1;'
-          then:
-            - lvgl.widget.update: {{id: mode_icon, text_color: 0x5cc0ff}}
-            - lvgl.widget.update: {{id: mode_label, text_color: 0x5cc0ff}}
-      - if:
-          condition:
-            lambda: 'return ws::view(id(cur_room)).cls == 2;'
-          then:
-            - lvgl.widget.update: {{id: mode_icon, text_color: 0x4fd1c5}}
-            - lvgl.widget.update: {{id: mode_label, text_color: 0x4fd1c5}}
-      - if:
-          condition:
-            lambda: 'return ws::view(id(cur_room)).cls == 3;'
-          then:
-            - lvgl.widget.update: {{id: mode_icon, text_color: 0xc8d2e0}}
-            - lvgl.widget.update: {{id: mode_label, text_color: 0xc8d2e0}}
-      - if:
-          condition:
-            lambda: 'return ws::view(id(cur_room)).cls == 4;'
-          then:
-            - lvgl.widget.update: {{id: mode_icon, text_color: 0x8d99ad}}
-            - lvgl.widget.update: {{id: mode_label, text_color: 0x8d99ad}}
-      - if:
-          condition:
-            lambda: 'return ws::view(id(cur_room)).cls == 5;'
-          then:
-            - lvgl.widget.update: {{id: mode_icon, text_color: 0x8d99ad}}
-            - lvgl.widget.update: {{id: mode_label, text_color: 0x8d99ad}}
-      - if:
-          condition:
-            lambda: 'return ws::view(id(cur_room)).cls == 6;'
-          then:
-            - lvgl.widget.update: {{id: mode_icon, text_color: 0xffd166}}
-            - lvgl.widget.update: {{id: mode_label, text_color: 0xffd166}}
-      - lvgl.label.update:
-          id: floor_label
-          text: !lambda 'return ws::floor_name(ws::floor_of(id(cur_room)));'
-      - if:
-          condition:
-            lambda: 'return ws::floor_of(id(cur_room)) == 1;'
-          then:
-            - lvgl.widget.update: {{id: floor_label, text_color: 0xffc266}}
-            - lvgl.widget.update: {{id: mr_hl, bg_color: 0xffc266, border_color: 0xFFFFFF}}
-            - lvgl.widget.update: {{id: mr_0, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_1, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_2, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_3, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_4, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_5, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_6, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_7, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_8, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_9, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_10, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_11, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_12, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-            - lvgl.widget.update: {{id: mr_13, bg_color: 0x4a3b22, border_color: 0xb08a4a}}
-      - if:
-          condition:
-            lambda: 'return ws::floor_of(id(cur_room)) == 2;'
-          then:
-            - lvgl.widget.update: {{id: floor_label, text_color: 0x5ff0b0}}
-            - lvgl.widget.update: {{id: mr_hl, bg_color: 0x5ff0b0, border_color: 0xFFFFFF}}
-            - lvgl.widget.update: {{id: mr_0, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_1, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_2, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_3, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_4, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_5, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_6, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_7, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_8, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_9, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_10, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_11, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_12, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-            - lvgl.widget.update: {{id: mr_13, bg_color: 0x1f4a3a, border_color: 0x4fae8a}}
-      - if:
-          condition:
-            lambda: 'return ws::floor_of(id(cur_room)) == 3;'
-          then:
-            - lvgl.widget.update: {{id: floor_label, text_color: 0xc9a8ff}}
-            - lvgl.widget.update: {{id: mr_hl, bg_color: 0xc9a8ff, border_color: 0xFFFFFF}}
-            - lvgl.widget.update: {{id: mr_0, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_1, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_2, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_3, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_4, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_5, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_6, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_7, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_8, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_9, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_10, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_11, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_12, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-            - lvgl.widget.update: {{id: mr_13, bg_color: 0x3a2f5c, border_color: 0x8f7bd6}}
-      - lvgl.widget.update:
-          id: mr_0
-          hidden: !lambda 'return !ws::map_rect(0, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(0, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(0, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(0, id(cur_room)).w > 0 ? ws::map_rect(0, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(0, id(cur_room)).h > 0 ? ws::map_rect(0, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_1
-          hidden: !lambda 'return !ws::map_rect(1, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(1, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(1, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(1, id(cur_room)).w > 0 ? ws::map_rect(1, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(1, id(cur_room)).h > 0 ? ws::map_rect(1, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_2
-          hidden: !lambda 'return !ws::map_rect(2, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(2, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(2, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(2, id(cur_room)).w > 0 ? ws::map_rect(2, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(2, id(cur_room)).h > 0 ? ws::map_rect(2, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_3
-          hidden: !lambda 'return !ws::map_rect(3, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(3, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(3, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(3, id(cur_room)).w > 0 ? ws::map_rect(3, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(3, id(cur_room)).h > 0 ? ws::map_rect(3, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_4
-          hidden: !lambda 'return !ws::map_rect(4, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(4, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(4, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(4, id(cur_room)).w > 0 ? ws::map_rect(4, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(4, id(cur_room)).h > 0 ? ws::map_rect(4, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_5
-          hidden: !lambda 'return !ws::map_rect(5, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(5, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(5, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(5, id(cur_room)).w > 0 ? ws::map_rect(5, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(5, id(cur_room)).h > 0 ? ws::map_rect(5, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_6
-          hidden: !lambda 'return !ws::map_rect(6, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(6, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(6, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(6, id(cur_room)).w > 0 ? ws::map_rect(6, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(6, id(cur_room)).h > 0 ? ws::map_rect(6, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_7
-          hidden: !lambda 'return !ws::map_rect(7, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(7, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(7, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(7, id(cur_room)).w > 0 ? ws::map_rect(7, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(7, id(cur_room)).h > 0 ? ws::map_rect(7, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_8
-          hidden: !lambda 'return !ws::map_rect(8, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(8, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(8, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(8, id(cur_room)).w > 0 ? ws::map_rect(8, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(8, id(cur_room)).h > 0 ? ws::map_rect(8, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_9
-          hidden: !lambda 'return !ws::map_rect(9, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(9, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(9, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(9, id(cur_room)).w > 0 ? ws::map_rect(9, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(9, id(cur_room)).h > 0 ? ws::map_rect(9, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_10
-          hidden: !lambda 'return !ws::map_rect(10, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(10, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(10, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(10, id(cur_room)).w > 0 ? ws::map_rect(10, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(10, id(cur_room)).h > 0 ? ws::map_rect(10, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_11
-          hidden: !lambda 'return !ws::map_rect(11, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(11, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(11, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(11, id(cur_room)).w > 0 ? ws::map_rect(11, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(11, id(cur_room)).h > 0 ? ws::map_rect(11, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_12
-          hidden: !lambda 'return !ws::map_rect(12, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(12, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(12, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(12, id(cur_room)).w > 0 ? ws::map_rect(12, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(12, id(cur_room)).h > 0 ? ws::map_rect(12, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_13
-          hidden: !lambda 'return !ws::map_rect(13, id(cur_room)).ok;'
-          x: !lambda 'return ws::map_rect(13, id(cur_room)).x;'
-          y: !lambda 'return ws::map_rect(13, id(cur_room)).y;'
-          width: !lambda 'return ws::map_rect(13, id(cur_room)).w > 0 ? ws::map_rect(13, id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_rect(13, id(cur_room)).h > 0 ? ws::map_rect(13, id(cur_room)).h : 4;'
-      - lvgl.widget.update:
-          id: mr_hl
-          hidden: !lambda 'return !ws::map_sel(id(cur_room)).ok;'
-          x: !lambda 'return ws::map_sel(id(cur_room)).x;'
-          y: !lambda 'return ws::map_sel(id(cur_room)).y;'
-          width: !lambda 'return ws::map_sel(id(cur_room)).w > 0 ? ws::map_sel(id(cur_room)).w : 4;'
-          height: !lambda 'return ws::map_sel(id(cur_room)).h > 0 ? ws::map_sel(id(cur_room)).h : 4;'
       - if:
           condition:
             lambda: 'return id(pend_t) >= 0;'
@@ -935,7 +712,7 @@ lvgl:
             text_color: 0x5cc0ff
         - label:
             id: icon_weight
-            text: "\U000F05D1"
+            text: "\U000F04CE"
             x: 380
             y: 168
             text_font: mdi_36
@@ -948,15 +725,6 @@ lvgl:
             width: 140
             text_align: CENTER
             text_font: montserrat_48
-            text_color: 0xc9a8ff
-        - label:
-            id: allow_label
-            text: ""
-            x: 328
-            y: 262
-            width: 140
-            text_align: CENTER
-            text_font: montserrat_20
             text_color: 0xc9a8ff
         - label:
             id: temp_label

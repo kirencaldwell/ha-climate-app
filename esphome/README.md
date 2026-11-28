@@ -6,7 +6,7 @@ The hold buttons are faded until something is changed.
 
 - `gen_wall_screen.py` generates `wall-screen.yaml` (edit the generator, not the YAML); `wall_screen.h` parses the data.
 - **Synced from Room Climate at run time, no reflashing:** the room list, order and names, each room's current temperature, target,
-  weight and hold time left, the weight steps (`core.WEIGHT_LADDER`), the hold buttons' hours (setting `screen_hold_hours`,
+  weight and hold time left, the priority steps (`core.WEIGHT_LADDER`, shown as levels 1 to 9), the hold buttons' hours (setting `screen_hold_hours`,
   default `1,2,4,8`), the temperature range (`screen_temp_min` / `screen_temp_max`) and the weight reference
   (`allowable_ref_f`). All of it comes from `sensor.room_climate_wall_screen` (attributes `rooms_json`, `config_json`).
 - **Needs a new firmware (recompile, then flash over USB or Wi-Fi):** the look and layout, the number of hold buttons (four) and

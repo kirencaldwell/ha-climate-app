@@ -19,32 +19,19 @@
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const TEMP_MIN = 55, TEMP_MAX = 85;  // schedule editor range (F)
 // The chart editor edits either schedule: what each point's value is, its range and gridlines, and how it's shown.
-// A room's weight is an exchange rate between rooms' errors: 1 °F of error in a weight-w room costs as much as w °F in a
-// weight-1 room, i.e. the room is allowed 1/√w °F. The weight schedule is edited on this ladder (by index).
+// What the user sees is a PRIORITY from 1 (lowest) to 9 (highest): which rooms are favoured when the house can't please everyone.
+// Internally each priority is a planner weight (this ladder, by index); the numbers have no meaning outside the planner.
 const LADDER = [0.5, 1, 2, 3, 4, 5, 10, 25, 100];
 const nearestRung = w => LADDER.reduce((b, v, i) => Math.abs(Math.log(v / w)) < Math.abs(Math.log(LADDER[b] / w)) ? i : b, 0);
-const allowable = w => +(1 / Math.sqrt(Math.max(w, 0.01))).toFixed(2);
-const fmtW = w => `${+(+w).toFixed(2)}`;
+const prio = w => nearestRung(w) + 1;      // a weight's priority level, 1..9
 const pipsOn = w => Math.min(5, Math.ceil(Math.log2(w + 1)));
-const pipsHtml = w => `<span class="rc-pips" title="Weight ${fmtW(w)} · allowed error ±${allowable(w)}°">${[1, 2, 3, 4, 5].map(n => `<b class="${n <= pipsOn(w) ? "on" : ""}"></b>`).join("")}</span>`;
+const pipsHtml = w => `<span class="rc-pips" title="Priority ${prio(w)} of 9">${[1, 2, 3, 4, 5].map(n => `<b class="${n <= pipsOn(w) ? "on" : ""}"></b>`).join("")}</span>`;
 const SCHED_KINDS = {
   temp: { key: "schedule", field: "temp", title: "Schedule", color: "#3fa9ff", lo: TEMP_MIN, hi: TEMP_MAX, grid: 5, fmt: v => `${v}°`, def: r => r.default_temp,
           hint: "The temperature holds until the next point" },
-  prio: { key: "priority_schedule", field: "priority", title: "Weight schedule", color: "#b692f6", lo: 0, hi: LADDER.length - 1, grid: 1, fmt: v => `w${LADDER[v]}`, def: r => nearestRung(r.priority),
+  prio: { key: "priority_schedule", field: "priority", title: "Priority schedule", color: "#b692f6", lo: 0, hi: LADDER.length - 1, grid: 1, fmt: v => `P${v + 1}`, def: r => nearestRung(r.priority),
           enc: w => nearestRung(w), dec: v => LADDER[v],
-          hint: "The weight holds until the next point. A room of weight w is allowed about 1/√w °F of error (1 → 1°, 4 → 0.5°, 25 → 0.2°); the planner trades errors between rooms at that rate" },
-};
-
-const toMin = s => { const [h, m] = s.split(":"); return +h * 60 + +m; };
-const toHHMM = m => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
-const fmtTime = m => { const h = Math.floor(m / 60), mm = String(m % 60).padStart(2, "0"); return `${h % 12 || 12}:${mm} ${h < 12 ? "AM" : "PM"}`; };
-const todayIdx = () => (new Date().getDay() + 6) % 7;  // Mon=0
-const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-// Chart line tiers, so the eye goes to what matters:
-//   main: what really happened (thick, text colour, outlined, drawn on top)
-//   key:  the model's version to compare against it (coloured, medium)
-//   ref:  baselines and context (thin, faded grey)
-const TIERS = { main: { w: 3, op: 1, halo: true }, key: { w: 2.2, op: .95 }, ref: { w: 1.5, op: .6, color: "#8b96a8", dash: "2 4" } };
+          hint: "The priority holds until the next point. Rooms with a higher priority are favoured when the house can't keep every room on target", dash: "2 4" } };
 const TIER_RANK = { ref: 0, key: 1, main: 2 };
 const HALO = "var(--card-background-color, #121a28)";
 const tier = sr => {
@@ -71,15 +58,6 @@ const CSS = `
 .rc-maps { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
 .rc-maps .rc-map { flex: 1 1 260px; }
 .rc-all .rc-panel { flex: 1 1 100%; }
-.rc-bal-row { padding: 10px 0; border-top: 1px solid var(--divider-color, #ffffff24); }
-.rc-bal-row:first-child { border-top: 0; }
-.rc-bal-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
-.rc-bal-head b { font-size: 1.02em; }
-.rc-bal-row input[type=range] { width: 100%; margin: 8px 0 6px; accent-color: var(--primary-color, #03a9f4); height: 28px; }
-.rc-barbox { position: relative; height: 12px; border-radius: 6px; background: #ffffff14; }
-.rc-barbox > i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 6px; transition: width .2s; }
-.rc-barbox > u { position: absolute; top: -3px; bottom: -3px; width: 2px; background: #fff; opacity: .85; text-decoration: none; }
-.rc-bal-sum { display: flex; justify-content: space-between; align-items: baseline; padding: 8px 0 2px; font-size: 1.1em; }
 .rc-dial { width: 100%; max-width: 340px; display: block; margin: 0 auto; touch-action: none; user-select: none; -webkit-user-select: none; }
 .rc-dkey { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 2px 0 6px; }
 .rc-dkey .rc-step { background: #ffffff0d; border-radius: 12px; padding: 2px 4px; }
@@ -279,14 +257,13 @@ class RoomMapCard extends HTMLElement {
     if (ut && this._admin) { this._openUnit(ut.dataset.unit); return; }
     const t = e.target.closest("[data-act],[data-room],[data-floor]");
     if (!t || !this._data) return;
-    if (["diag", "model", "balance", "ctl", "exp-start", "exp-stop"].includes(t.dataset.act) && !this._admin) return;  // admin view only
+    if (["diag", "model", "ctl", "exp-start", "exp-stop"].includes(t.dataset.act) && !this._admin) return;  // admin view only
     if (t.dataset.act === "toggle-ops") { this._showOpenings = !this._showOpenings; if (!this._showOpenings) this._mainOp = null; this._render(); return; }
     if (t.dataset.act === "close-room") { this._sel = null; this._render(); return; }
     if (t.dataset.act === "op-close") { this._mainOp = null; this._render(); return; }
     if (t.dataset.act === "ov-place" && this._admin) { this._ovPlace = this._ovPlace === t.dataset.e ? null : t.dataset.e; this._render(); return; }
     if (t.dataset.act === "ov-cancel") { this._ovPlace = null; this._render(); return; }
     if (t.dataset.act === "diag") { this._openDiag(); return; }
-    if (t.dataset.act === "balance") { this._openBalance(); return; }
     if (t.dataset.act === "model") { this._openModel(); return; }
     if (t.dataset.act === "ctl") { this._setControl(t.dataset.u, t.dataset.c); return; }
     if (t.dataset.act === "exp-start") { this._experiment(+t.dataset.h); return; }
@@ -652,7 +629,7 @@ class RoomMapCard extends HTMLElement {
       .sort((a, b) => toMin(a.start) - toMin(b.start))
       .map(e => `${fmtTime(toMin(e.start))} → ${fmt(e)}`).join(" · ");
     const today = todayOf(room.schedule, e => `${e.temp}°`);
-    const ptoday = todayOf(room.priority_schedule, e => `w${fmtW(e.priority)}`);
+    const ptoday = todayOf(room.priority_schedule, e => `P${prio(e.priority)}`);
     const pnow = live.priority ?? room.priority;
     const ctlU = ((this._data.units_live || {})[room.unit] || {}).control;
     el.innerHTML = `${this._config.compact && !this._popup() ? `<button data-act="close-room" style="float:right">Close</button>` : ""}<h3>${room.name}</h3>
@@ -670,13 +647,13 @@ class RoomMapCard extends HTMLElement {
       <div class="rc-sect"><h4>Schedule</h4>
         <p class="rc-sub" style="margin:8px 0">${today || "No schedule for today — using the default temperature."}</p>
         <button data-act="sched" style="width:100%">Edit schedule…</button></div>
-      <details class="rc-sect"${this._advOpen ? " open" : ""} data-adv="1"><summary style="cursor:pointer;padding:10px 0;color:var(--secondary-text-color,#9aa7b8)">Advanced: default temperature and weight</summary>
+      <details class="rc-sect"${this._advOpen ? " open" : ""} data-adv="1"><summary style="cursor:pointer;padding:10px 0;color:var(--secondary-text-color,#9aa7b8)">Advanced: default temperature and priority</summary>
         <div class="rc-row"><span class="rc-lbl">Default temp</span>${step("def", room.default_temp)}</div>
-        <div class="rc-row"><span class="rc-lbl">${(room.priority_schedule || []).length ? "Default weight" : "Weight"}</span>
-          <div class="rc-chips" title="How much this room's comfort counts against the others'; allowed error is about 1/√weight °F">${LADDER.map(n => `<button data-act="prio" data-v="${n}" class="${n === +room.priority ? "on" : ""}">${n}</button>`).join("")}</div></div>
-        <p class="rc-sub" style="margin:0 0 6px">Weight now ${fmtW(pnow)} → allowed error ±${allowable(pnow)}°</p>
-        <p class="rc-sub" style="margin:8px 0">Weight schedule today: ${ptoday || "none — the default weight applies"}</p>
-        <button data-act="psched" style="width:100%">Edit weight schedule…</button></details>`;
+        <div class="rc-row"><span class="rc-lbl">${(room.priority_schedule || []).length ? "Default priority" : "Priority"}</span>
+          <div class="rc-chips" title="1 (lowest) to 9 (highest): which rooms are favoured when the house can't please everyone">${LADDER.map((n, i) => `<button data-act="prio" data-v="${n}" class="${i === nearestRung(+room.priority) ? "on" : ""}">${i + 1}</button>`).join("")}</div></div>
+        <p class="rc-sub" style="margin:0 0 6px">Priority now ${prio(pnow)} of 9</p>
+        <p class="rc-sub" style="margin:8px 0">Priority schedule today: ${ptoday || "none — the default priority applies"}</p>
+        <button data-act="psched" style="width:100%">Edit priority schedule…</button></details>`;
     this._roomHist(room.id);
   }
 
@@ -706,17 +683,17 @@ class RoomMapCard extends HTMLElement {
     const w = LADDER[P.w], read = live.temp;
     const lbl = (x, y, t, c) => `<text x="${x}" y="${y}" text-anchor="middle" font-size="11" fill="${c}" fill-opacity=".8">${t}</text>`;
     return ring(rT, CT, fT(P.t), fT(live.target), read == null ? null : fT(read), dT) + ring(rW, CW, fW(P.w), fW(nearestRung(live.priority ?? room.priority)), null, dW) +
-      lbl(60, 262, `${TEMP_MIN}°`, CT) + lbl(240, 262, `${TEMP_MAX}°`, CT) + lbl(86, 238, `w${LADDER[0]}`, CW) + lbl(214, 238, `w${LADDER[LADDER.length - 1]}`, CW) +
+      lbl(60, 262, `${TEMP_MIN}°`, CT) + lbl(240, 262, `${TEMP_MAX}°`, CT) + lbl(86, 238, "1", CW) + lbl(214, 238, `${LADDER.length}`, CW) +
       `<text x="150" y="146" text-anchor="middle" font-size="44" font-weight="600" fill="currentColor">${read == null ? "—" : read.toFixed(1) + "°"}</text>
        <text x="150" y="170" text-anchor="middle" font-size="15" fill="${dT ? CT : "currentColor"}" fill-opacity="${dT ? 1 : .7}">target ${Math.round(P.t)}°${dT ? " (new)" : ""}</text>
-       <text x="150" y="190" text-anchor="middle" font-size="13" fill="${dW ? CW : "currentColor"}" fill-opacity="${dW ? 1 : .7}">weight ${fmtW(w)} · ±${allowable(w)}°${dW ? " (new)" : ""}</text>`;
+       <text x="150" y="190" text-anchor="middle" font-size="13" fill="${dW ? CW : "currentColor"}" fill-opacity="${dW ? 1 : .7}">priority ${prio(w)}${dW ? " (new)" : ""}</text>`;
   }
   _holdBox(room, live) {
     const P = this._pending(room, live), dT = Math.abs(P.t - live.target) > 0.01, dW = P.w !== nearestRung(live.priority ?? room.priority);
     const hu = room.hold_until ? Date.parse(room.hold_until) : null;
     const active = (room.hold_temp != null || room.hold_priority != null) && (hu == null || hu > Date.now());
-    const what = [dT ? `${Math.round(P.t)}°` : "", dW ? `weight ${fmtW(LADDER[P.w])}` : ""].filter(Boolean).join(" · ");
-    const left = active ? `<div class="rc-banner" style="background:#3fa9ff14;color:inherit;margin:0 0 8px">Holding ${[room.hold_temp != null ? room.hold_temp + "°" : "", room.hold_priority != null ? "weight " + fmtW(room.hold_priority) : ""].filter(Boolean).join(" · ")}${hu ? ` until ${new Date(hu).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : ""}<button data-act="dclear">Clear hold</button></div>` : "";
+    const what = [dT ? `${Math.round(P.t)}°` : "", dW ? `priority ${P.w + 1}` : ""].filter(Boolean).join(" · ");
+    const left = active ? `<div class="rc-banner" style="background:#3fa9ff14;color:inherit;margin:0 0 8px">Holding ${[room.hold_temp != null ? room.hold_temp + "°" : "", room.hold_priority != null ? "priority " + prio(room.hold_priority) : ""].filter(Boolean).join(" · ")}${hu ? ` until ${new Date(hu).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : ""}<button data-act="dclear">Clear hold</button></div>` : "";
     return `${left}<div class="rc-sub" style="margin:6px 0 4px">${what ? `Hold ${what} for` : "Turn a dial, then choose how long to hold it"}</div>
       <div class="rc-chips" style="display:flex;gap:6px">${[1, 2, 4, 8].map(h => `<button data-act="dhold" data-h="${h}" style="flex:1" ${what ? "" : "disabled"}>${h} h</button>`).join("")}</div>`;
   }
@@ -727,15 +704,15 @@ class RoomMapCard extends HTMLElement {
     const stepT = (act, val) => `<div class="rc-step"><button data-act="${act}" data-d="-1" aria-label="Lower">−</button><span>${val}°</span><button data-act="${act}" data-d="1" aria-label="Raise">+</button></div>`;
     return `<p class="rc-sub" style="text-align:center;margin:0">${live.rh != null ? `${Math.round(live.rh)}% RH · ` : ""}${isOurs(ctlU) ? `unit ${live.mode === "off" ? "idle" : live.mode}` : `<span style="color:#ffd166">its own thermostat is in control</span>`}</p>
       <svg class="rc-dial" viewBox="0 0 300 275" data-dial="1">${this._dialInner(room, live)}</svg>
-      <div class="rc-dkey" data-slot="dkey"><span style="color:#3fa9ff;align-self:center">Temp</span>${stepT("dial-t", Math.round(P.t))}<span style="color:#b692f6;align-self:center">Weight</span>${step("dial-w", "w" + fmtW(LADDER[P.w]))}</div>
+      <div class="rc-dkey" data-slot="dkey"><span style="color:#3fa9ff;align-self:center">Temp</span>${stepT("dial-t", Math.round(P.t))}<span style="color:#b692f6;align-self:center">Priority</span>${step("dial-w", "P" + (P.w + 1))}</div>
       <div data-slot="hold">${this._holdBox(room, live)}</div>
-      <button data-act="sched" style="width:100%;margin-top:12px">Temperature &amp; weight schedule…</button>
+      <button data-act="sched" style="width:100%;margin-top:12px">Temperature &amp; priority schedule…</button>
       <details class="rc-sect"${this._histOpen ? " open" : ""} data-hist="1"><summary style="cursor:pointer;padding:10px 0;color:var(--secondary-text-color,#9aa7b8)">History: temperature vs target</summary>${this._roomChart(room)}</details>
-      <details class="rc-sect"${this._advOpen ? " open" : ""} data-adv="1"><summary style="cursor:pointer;padding:10px 0;color:var(--secondary-text-color,#9aa7b8)">Advanced: default temperature and weight</summary>
+      <details class="rc-sect"${this._advOpen ? " open" : ""} data-adv="1"><summary style="cursor:pointer;padding:10px 0;color:var(--secondary-text-color,#9aa7b8)">Advanced: default temperature and priority</summary>
         <div class="rc-row"><span class="rc-lbl">Default temp</span>${stepT("def", room.default_temp)}</div>
-        <div class="rc-row"><span class="rc-lbl">${(room.priority_schedule || []).length ? "Default weight" : "Weight"}</span>
-          <div class="rc-chips" title="How much this room's comfort counts against the others'; allowed error is about 1/√weight °F">${LADDER.map(n => `<button data-act="prio" data-v="${n}" class="${n === +room.priority ? "on" : ""}">${n}</button>`).join("")}</div></div>
-        <p class="rc-sub" style="margin:0 0 6px">Weight now ${fmtW(pnow)} → allowed error ±${allowable(pnow)}°</p></details>`;
+        <div class="rc-row"><span class="rc-lbl">${(room.priority_schedule || []).length ? "Default priority" : "Priority"}</span>
+          <div class="rc-chips" title="1 (lowest) to 9 (highest): which rooms are favoured when the house can't please everyone">${LADDER.map((n, i) => `<button data-act="prio" data-v="${n}" class="${i === nearestRung(+room.priority) ? "on" : ""}">${i + 1}</button>`).join("")}</div></div>
+        <p class="rc-sub" style="margin:0 0 6px">Priority now ${prio(pnow)} of 9</p></details>`;
   }
   // The 15 s refresh of an open room pop-up: update the dial, the hold box and the chart in place. Rebuilding the whole panel
   // collapsed the history section and reset its scroll.
@@ -752,7 +729,7 @@ class RoomMapCard extends HTMLElement {
     const live = this._data.live[room.id] || {}, P = this._pending(room, live);
     const svg = m.querySelector("svg[data-dial]"); if (svg) svg.innerHTML = this._dialInner(room, live);
     const k = m.querySelector('[data-slot="dkey"]');
-    if (k) { const sp = k.querySelectorAll(".rc-step span"); if (sp[0]) sp[0].textContent = Math.round(P.t) + "°"; if (sp[1]) sp[1].textContent = "w" + fmtW(LADDER[P.w]); }
+    if (k) { const sp = k.querySelectorAll(".rc-step span"); if (sp[0]) sp[0].textContent = Math.round(P.t) + "°"; if (sp[1]) sp[1].textContent = "P" + (P.w + 1); }
     const h = m.querySelector('[data-slot="hold"]'); if (h) h.innerHTML = this._holdBox(room, live);
   }
   _dialBind(el, room) {
@@ -859,7 +836,7 @@ class RoomMapCard extends HTMLElement {
       <div class="rc-legend"><span><b style="color:#2bb3a7">━</b> relative humidity</span><span>▒ 30–60%</span></div>`;
   }
 
-  // Reading (solid) against its target (dashed step) with the room's allowed-error band, from the 5-minute samples.
+  // Reading (solid) against its target (dashed step), from the 5-minute samples.
   _roomChart(room) {
     const hours = this._rhHours || 24, c = this._rh;
     const btns = [6, 24, 72].map(h => `<button data-act="rh" data-h="${h}" class="${h === hours ? "on" : ""}">${h} h</button>`).join("");
@@ -888,14 +865,12 @@ class RoomMapCard extends HTMLElement {
     const ok = pts.filter(p => p[1] != null && p[2] != null);
     const seg = (f) => ok.map((p, i) => `${i ? "L" : "M"}${x(Date.parse(p[0])).toFixed(1)},${y(f(p)).toFixed(1)}`).join("");
     const stepPath = ok.map((p, i) => `${i ? `H${x(Date.parse(p[0])).toFixed(1)}V` : "M"}${i ? "" : x(Date.parse(p[0])).toFixed(1) + ","}${y(p[2]).toFixed(1)}`).join("");
-    const band = ok.length ? `<path d="${ok.map((p, i) => `${i ? "L" : "M"}${x(Date.parse(p[0])).toFixed(1)},${y(p[2] + allowable(p[3] || 1)).toFixed(1)}`).join("")}` +
-      `${[...ok].reverse().map(p => `L${x(Date.parse(p[0])).toFixed(1)},${y(p[2] - allowable(p[3] || 1)).toFixed(1)}`).join("")}Z" fill="var(--primary-color, #03a9f4)" fill-opacity=".14"/>` : "";
     const last = ok[ok.length - 1];
-    return `<div class="rc-hist">${head}<svg viewBox="0 0 ${W} ${H}" style="width:100%;display:block">${g}${band}` +
+    return `<div class="rc-hist">${head}<svg viewBox="0 0 ${W} ${H}" style="width:100%;display:block">${g}` +
       `<path d="${stepPath}" fill="none" stroke="currentColor" stroke-opacity=".7" stroke-width="1.5" stroke-dasharray="4 3"/>` +
       (predPath ? `<path d="${predPath}" fill="none" stroke="#ffb454" stroke-width="1.6" stroke-linejoin="round"/>` : "") +
       `<path d="${seg(p => p[1])}" fill="none" stroke="var(--primary-color, #03a9f4)" stroke-width="2" stroke-linejoin="round"/></svg>` +
-      `<div class="rc-legend"><span><b style="color:var(--primary-color, #03a9f4)">━</b> temperature ${last ? last[1] + "°" : ""}</span><span>┅ target ${last ? last[2] + "°" : ""}</span><span>▒ allowed error</span>${predPath ? `<span><b style="color:#ffb454">━</b> model's guess ${this._rhPred === "120" ? "2 h" : "1 h"} earlier</span>` : ""}</div>
+      `<div class="rc-legend"><span><b style="color:var(--primary-color, #03a9f4)">━</b> temperature ${last ? last[1] + "°" : ""}</span><span>┅ target ${last ? last[2] + "°" : ""}</span>${predPath ? `<span><b style="color:#ffb454">━</b> model's guess ${this._rhPred === "120" ? "2 h" : "1 h"} earlier</span>` : ""}</div>
       ${prd.length ? `<div class="rc-chips" style="margin:4px 0"><button data-act="rpred" data-v="60" class="${this._rhPred !== "120" ? "on" : ""}">1 h ahead</button><button data-act="rpred" data-v="120" class="${this._rhPred === "120" ? "on" : ""}">2 h ahead</button></div>` : ""}${this._humChart(c.hum, hours)}</div>`;
   }
 
@@ -967,8 +942,7 @@ class RoomMapCard extends HTMLElement {
       ${pr ? `<div class="rc-sect"><h4>Most important rooms now</h4>${pr}</div>` : ""}
       <p class="rc-sub" style="margin:12px 0">Tap a room to adjust it.</p>
       ${this._admin ? `<div class="rc-chips" style="display:flex;gap:8px"><button data-act="diag" style="flex:1">Diagnostics</button>
-        <button data-act="model" style="flex:1">Model</button>
-        <button data-act="balance" style="flex:1">Balance</button></div>` : ""}`;
+        <button data-act="model" style="flex:1">Model</button></div>` : ""}`;
   }
 
   // One line for everyone: what the house is doing, how close it is, and the next scheduled change.
@@ -1046,93 +1020,6 @@ class RoomMapCard extends HTMLElement {
     } catch (e) { /* keep the old numbers */ } finally { this._metricsBusy = false; }
   }
 
-
-  // ---- the mixing board: what tracking error can each room get, and what does favouring one room cost the rest? ----
-  _openBalance() {
-    this._closeSchedule();
-    const m = this._modal = document.createElement("div");
-    m.className = "rc-modal";
-    m.innerHTML = `<style>${CSS}</style><div class="rc-sheet" role="dialog" aria-label="Balance">
-      <header><h3>Balance: who can be tracked how well</h3><button data-x="close" aria-label="Close">✕</button></header>
-      <div class="rc-body" data-slot="bal"><p class="rc-sub">Working it out…</p></div>
-      <footer><button data-x="reset">Reset sliders</button><button data-x="close" class="on">Close</button></footer></div>`;
-    document.body.append(m);
-    this._bal = { hours: 8, mult: {}, block: -1, linked: true, data: null, seq: 0, timer: null };
-    m.addEventListener("click", e => {
-      const b = e.target.closest("[data-x],[data-bh],[data-bb],[data-bl]");
-      if (e.target.classList.contains("rc-modal") || (b && b.dataset.x === "close")) { this._closeSchedule(); this._render(); return; }
-      if (!b) return;
-      if (b.dataset.x === "reset") { this._bal.mult = {}; this._balCall(); return; }
-      if (b.dataset.bh) { this._bal.hours = +b.dataset.bh; this._bal.block = -1; this._balCall(); return; }
-      if (b.dataset.bb != null) { this._bal.block = +b.dataset.bb; this._balDraw(); return; }
-      if (b.dataset.bl) { this._bal.linked = !this._bal.linked; this._balDraw(); return; }
-    });
-    m.addEventListener("input", e => {
-      const r = e.target.closest("input[data-room]"); if (!r) return;
-      const B = this._bal, id = r.dataset.room, v = +r.value;           // slider value: log2 of the multiplier
-      const old = Math.log2(B.mult[id] || 1), d = v - old;
-      B.mult[id] = Math.pow(2, v);
-      if (B.linked && B.data) {                                           // zero-sum: what one room gains the others give up
-        const others = Object.keys(B.data.rooms).filter(k => k !== id);
-        others.forEach(k => { const c = Math.max(-2, Math.min(2, Math.log2(B.mult[k] || 1) - d / others.length)); B.mult[k] = Math.pow(2, c); });
-      }
-      this._balDraw(true);
-      clearTimeout(B.timer); B.timer = setTimeout(() => this._balCall(), 250);
-    });
-    this._onKey = e => { if (e.key === "Escape") { this._closeSchedule(); this._render(); } };
-    document.addEventListener("keydown", this._onKey);
-    this._balCall();
-  }
-  async _balCall() {
-    const B = this._bal; if (!B || !this._modal) return;
-    const seq = ++B.seq, mult = {};
-    for (const [k, v] of Object.entries(B.mult)) if (Math.abs(Math.log2(v)) > 0.02) mult[k] = +v.toFixed(3);
-    try {
-      const d = await this._hass.callWS({ type: "room_climate/balance", hours: B.hours, ...(Object.keys(mult).length ? { mult } : {}) });
-      if (seq !== B.seq || !this._modal) return;
-      B.data = d; this._balDraw();
-    } catch (e) {
-      const el = this._modal && this._modal.querySelector('[data-slot="bal"]');
-      if (el && seq === B.seq) el.innerHTML = `<p class="rc-sub">Not ready: ${String(e.message || e).replace(/[<&]/g, "")}</p>`;
-    }
-  }
-  _balDraw(keepSliders = false) {
-    const B = this._bal, el = this._modal && this._modal.querySelector('[data-slot="bal"]'); if (!B || !el || !B.data) return;
-    const d = B.data, blk = B.block >= 0 ? d.blocks[B.block] : null;
-    const fmt = iso => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }).replace(":00", "").replace(" ", "").toLowerCase();
-    const rooms = Object.entries(d.rooms);
-    const val = (rid, r) => { const src = blk ? blk.rooms[rid] : null; return { rms: src ? src.rms : r.rms, allowed: src ? src.allowed : r.allowed, weight: src ? src.weight : r.weight }; };
-    const cust = !!d.custom_house_error;
-    const scale = Math.max(2.5, ...rooms.map(([id, r]) => Math.max(val(id, r).rms, cust ? (r.custom || {}).rms || 0 : 0)));
-    if (keepSliders) {   // while dragging, only move the other sliders and their labels
-      rooms.forEach(([id]) => {
-        const s = el.querySelector(`input[data-room="${id}"]`); if (s && document.activeElement !== s) s.value = Math.log2(B.mult[id] || 1);
-        const l = el.querySelector(`[data-mx="${id}"]`); if (l) l.textContent = "×" + (B.mult[id] || 1).toFixed(2).replace(/\.?0+$/, "");
-      });
-      return;
-    }
-    const chip = (attr, v, on, txt) => `<button ${attr}="${v}" class="${on ? "on" : ""}" style="min-height:40px">${txt}</button>`;
-    const tl = [chip("data-bb", -1, B.block < 0, "All")].concat(d.blocks.map((b, i) => chip("data-bb", i, B.block === i, `${fmt(b.from)}–${fmt(b.to)}`))).join("");
-    const hs = [8, 24].map(h => chip("data-bh", h, B.hours === h, h + " h")).join("");
-    const rows = rooms.map(([id, r]) => {
-      const v = val(id, r), c = cust ? r.custom : null, rms = c ? (blk ? ((blk.rooms[id] || {}).rms ?? c.rms) : c.rms) : v.rms;
-      const col = x => x <= v.allowed ? "#3de0a5" : x <= 2 * v.allowed ? "#ffd166" : "#ff7a45";
-      const mx = B.mult[id] || 1;
-      return `<div class="rc-bal-row"><div class="rc-bal-head"><b>${r.name}</b>
-          <span class="rc-sub" style="margin:0">weight ${+v.weight.toFixed(2)} · allowed ±${v.allowed}° · <span data-mx="${id}">×${mx.toFixed(2).replace(/\.?0+$/, "")}</span></span></div>
-        <input type="range" min="-2" max="2" step="0.05" value="${Math.log2(mx)}" data-room="${id}" aria-label="${r.name} importance">
-        <div class="rc-barbox"><i style="width:${Math.min(100, 100 * rms / scale)}%;background:${col(rms)}"></i><u style="left:${100 * v.allowed / scale}%" title="allowed"></u></div>
-        <div class="rc-sub" style="margin:4px 0 0">predicted <b style="color:${col(rms)}">${rms.toFixed(2)}°</b>${c ? ` <span>(was ${v.rms.toFixed(2)}°)</span>` : ""}
-          <span style="opacity:.7"> · physics limit ${(r.bound ?? r.rms).toFixed(2)}°</span></div></div>`;
-    }).join("");
-    const base = blk ? blk.house_error : d.house_error;
-    el.innerHTML = `<div class="rc-chips" style="margin:0 0 6px">${hs}</div><div class="rc-chips" style="margin:0 0 6px">${tl}</div>
-      <div class="rc-bal-sum"><span>House error</span><b>${base.toFixed(2)}°${cust ? ` → <span style="color:${d.custom_house_error > d.house_error + 0.03 ? "#ff7a45" : "#3de0a5"}">${d.custom_house_error.toFixed(2)}°</span>` : ""}</b></div>
-      <p class="rc-sub" style="margin:0 0 6px">${d.mode === "cool" ? "Cooling" : "Heating"} plan for ${B.hours} h from now. The best the house can do for the schedule's targets and weights; slide a room's importance up and the others give way.</p>
-      <div class="rc-chips" style="margin:0 0 4px"><button data-bl="1" class="${B.linked ? "on" : ""}" style="min-height:40px">Zero-sum: ${B.linked ? "on" : "off"}</button></div>
-      ${rows}
-      <p class="rc-sub" style="margin:10px 0 0;font-size:.85em">${d.calibrated ? `Scaled to how this house has really performed (${d.cal_windows} windows from the last days). ` : "Not yet scaled to the real house: these are the model's limits. "}White tick: the error the weight allows. Green: within it. Predictions assume the model is right and units can modulate smoothly.</p>`;
-  }
 
   _openDiag() {
     this._closeSchedule();
@@ -1250,7 +1137,7 @@ class RoomMapCard extends HTMLElement {
       ${d.house && d.house.mode ? `<p class="rc-sub" style="margin:0 0 4px">House mode: <b>${d.house.mode}</b> · ${d.house.reason || ""}</p>` : ""}
       <p class="rc-sub" style="margin:0">${running} of ${units.length} units running</p>
       <div class="rc-units">${tiles}</div>
-      <div class="rc-sect"><h4>Rooms · by weight</h4>
+      <div class="rc-sect"><h4>Rooms · by priority</h4>
         ${this._scoreLine()}
         <div class="rc-rows">${rows}</div>
         <div class="rc-legend"><span>▼ colder than target</span><span>on target</span><span>warmer ▲</span></div></div>
@@ -1562,7 +1449,7 @@ class RoomMapCard extends HTMLElement {
   /* ---------- schedule editor (modal) ---------- */
   _openSchedule(room, kind = "temp") {
     this._closeSchedule();
-    // Both schedules on one chart (temperature on the left axis, weight on the right); one is edited at a time.
+    // Both schedules on one chart (temperature on the left axis, priority on the right); one is edited at a time.
     const mk = kk => {
       const k = SCHED_KINDS[kk];
       const days = DAYS.map((_, d) => (room[k.key] || []).filter(e => e.days.includes(d))
@@ -1666,7 +1553,7 @@ class RoomMapCard extends HTMLElement {
       <g pointer-events="none">${grid}<path d="${other}" fill="none" stroke="${ok.color}" stroke-opacity=".55" stroke-width="2" stroke-dasharray="6 4" stroke-linejoin="round"/>
       <path d="${area}" fill="${k.color}" fill-opacity=".15"/>
       <path d="${line}" fill="none" stroke="${k.color}" stroke-width="3" stroke-linejoin="round"/></g>${dots}<g pointer-events="none">${tip}</g>`;
-    m.querySelector('[data-slot="series"]').innerHTML = [["temp", "Temperature"], ["prio", "Weight"]].map(([id, n]) =>
+    m.querySelector('[data-slot="series"]').innerHTML = [["temp", "Temperature"], ["prio", "Priority"]].map(([id, n]) =>
       `<button data-x="series" data-s="${id}" class="${ed.cur === id ? "on" : ""}" style="${ed.cur === id ? "" : `color:${ed.sets[id].k.color}`}">Editing: ${n}</button>`).join("");
     m.querySelector('[data-slot="days"]').innerHTML = DAYS.map((n, d) =>
       `<button data-x="day" data-d="${d}" class="${d === ed.day ? "on" : ""}">${n}</button>`).join("");

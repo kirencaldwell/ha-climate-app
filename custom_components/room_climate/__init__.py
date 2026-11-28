@@ -30,7 +30,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import TemperatureConverter
 
-from . import balance, core, datalog, experiment, fit, mlmodel, moisture, mpc, openings
+from . import core, datalog, experiment, fit, mlmodel, moisture, mpc, openings
 from . import model as hm
 
 DOMAIN = "room_climate"
@@ -174,6 +174,7 @@ class Manager:
             loaded["unit_markers"] = seed.get("units", [])
             loaded["openings_seed_version"] = seed["version"]
             loaded["openings_seeded"] = True
+        loaded.pop("balance_cal", None)  # the achievable-error estimate was removed
         self.data = loaded
         await self._load_model()
 
@@ -776,191 +777,6 @@ class Manager:
         st = self.hass.states.get(entity_id)
         cur = st.attributes.get("current_temperature") if st else None
         return None if cur is None else TemperatureConverter.convert(float(cur), self.hass.config.units.temperature_unit, F)
-
-    # ---- achievable tracking error and the mixing board (balance.py) ----
-    def _weather_funcs(self, now):
-        """The planner's outdoor-temperature and sun forecasts as functions of time."""
-        settings = core.settings_from(self.data.get("settings"))
-        outdoor = self._outdoor(settings)
-        ent = self._outdoor_entity(settings)
-        wx = self.hass.states.get(ent) if ent else None
-        cloud = wx.attributes.get("cloud_coverage") if wx is not None else None
-        lat, lon = self.hass.config.latitude, self.hass.config.longitude
-        outdoor_ahead, cloud_ahead = self._weather_ahead(now, outdoor, cloud)
-
-        def sun_at(t):
-            irr = self.irradiance_at(t)
-            if irr is not None:
-                return hm.sun_from_irradiance(hm.sun_elevation(t, lat, lon), hm.sun_azimuth(t, lat, lon), *irr)
-            return hm.sun_at(t, lat, lon, cloud_ahead(t))
-        return outdoor_ahead, sun_at
-
-    def _balance_setup(self, now):
-        """Everything the estimator needs from the live house, read on the event loop (the heavy part runs in an executor)."""
-        m = self.shadow.model
-        if m is None:
-            raise ValueError("no thermal model yet")
-        rooms = [_room_from_dict(r) for r in self.data["rooms"]]
-        temps = {}
-        for r in rooms:
-            if r.sensor:
-                val, _ = self._f(r.sensor)
-                if val is not None:
-                    temps[r.id] = val
-        corr = self.shadow.corrections() if self.shadow.correct else {}
-        outdoor, sun = self._weather_funcs(now)
-        return {"model": m, "rooms": rooms, "units": [u["id"] for u in self.data["units"]], "temps": temps,
-                "offsets": (corr or {}).get("offsets"), "effect_scale": (corr or {}).get("effect_scale"),
-                "outdoor": outdoor, "sun": sun, "settings": core.settings_from(self.data.get("settings")), "now": now}
-
-    @staticmethod
-    def _balance_cuts(rooms, now, hours):
-        """Hours from now where a schedule entry (temperature or weight) of any room takes effect, merged within 90 minutes."""
-        cuts = []
-        for r in rooms:
-            for entries in (r.schedule, r.priority_schedule):
-                for e in entries:
-                    for back in (0, -1):
-                        day = now + timedelta(days=-back)
-                        if day.weekday() in e.days:
-                            t = day.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(minutes=e.minutes())
-                            h = (t - now).total_seconds() / 3600
-                            if 0.5 < h < hours - 0.5:
-                                cuts.append(h)
-        out = []
-        for h in sorted(cuts):
-            if not out or h - out[-1] >= 1.5:
-                out.append(h)
-        return out
-
-    def _balance_run(self, ctx, hours, mult, at_h):
-        """(blocking) Solve the window and the optional mix; returns the dict the card shows."""
-        now = ctx["now"]
-        t0 = now + timedelta(hours=at_h)
-        rooms = {r.id: r for r in ctx["rooms"]}
-        controlled = [r.id for r in ctx["rooms"] if r.unit]
-        key = (round(now.timestamp() / 600), hours, at_h)
-        cache = getattr(self, "_bal_cache", None)
-        if cache and cache["key"] == key:
-            est, base = cache["est"], cache["base"]
-        else:
-            temps = ctx["temps"]
-            est, base = balance.best_mode(ctx["model"], list(temps), ctx["units"], t0, hours, temps, ctx["outdoor"], ctx["sun"],
-                                          lambda t, rid: core.room_priority(rooms[rid], t), lambda t, rid: core.target_temp(rooms[rid], t),
-                                          controlled, ctx["settings"], offsets=ctx["offsets"], effect_scale=ctx["effect_scale"])
-            self._bal_cache = {"key": key, "est": est, "base": base}
-        cal = self.data.get("balance_cal")
-        cuts = self._balance_cuts(ctx["rooms"], t0, hours)
-        out = {"start": t0.isoformat(), "hours": hours, "mode": base["mode"], "calibrated": bool(cal),
-               "cal_windows": (cal or {}).get("windows"), "cal_at": (cal or {}).get("at"), "mult": mult or {}}
-        cb = balance.calibrated(base, cal)
-        custom = balance.calibrated(est.solve(mult, warm=est.last), cal) if mult else None
-        out["rooms"] = {}
-        for rid, v in cb["rooms"].items():
-            row = {"name": rooms[rid].name, "unit": rooms[rid].unit, **{k: v[k] for k in ("rms", "bias", "weight", "allowed", "bound")}}
-            row["target"] = round(core.target_temp(rooms[rid], t0), 1)
-            if custom:
-                c = custom["rooms"][rid]
-                row["custom"] = {"rms": c["rms"], "bound": c["bound"], "bias": c["bias"]}
-            out["rooms"][rid] = row
-        out["house_error"], out["house_bound"] = cb["house_error"], cb.get("bound_house", cb["house_error"])
-        if custom:
-            out["custom_house_error"] = custom["house_error"]
-        out["effort"] = base["effort"]
-        out["blocks"] = []
-        for b in balance.blocks_of(custom or base, est.p, cuts):
-            lo = t0 + timedelta(hours=b["from_h"])
-            hi = t0 + timedelta(hours=b["to_h"])
-            rb = {}
-            for rid, v in b["rooms"].items():
-                c = (cal or {}).get("rooms", {}).get(rid) or (cal or {}).get("pooled") or {"a": 1.0, "f": 0.0}
-                rb[rid] = dict(v, bound=v["rms"], rms=round(math.sqrt(c["a"] * v["rms"] ** 2 + c["f"]), 2)) if cal else v
-            out["blocks"].append({"from": lo.isoformat(), "to": hi.isoformat(), "rooms": rb,
-                                  "house_error": round(b["house_error"] * (cal or {}).get("house_scale", 1.0), 2) if b["house_error"] is not None else None})
-        return out
-
-    async def async_balance(self, hours: float = 8.0, mult: dict = None, at_h: float = 0.0) -> dict:
-        ctx = self._balance_setup(dt_util.now())
-        return await self.hass.async_add_executor_job(self._balance_run, ctx, float(hours), mult or None, float(at_h))
-
-    def _balance_calibrate_run(self, ctx, rows):
-        """(blocking) Replay the last days' windows through the estimator and compare with what the house really did."""
-        import bisect
-        times = [datetime.fromisoformat(r["t"]) for r in rows]
-        pairs, house = [], []
-        hours, step = 6.0, timedelta(hours=3)
-        t = times[0].replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-        end = times[-1] - timedelta(hours=hours)
-        units, model = ctx["units"], ctx["model"]
-        while t <= end:
-            i0, i1 = bisect.bisect_left(times, t), bisect.bisect_left(times, t + timedelta(hours=hours))
-            seg = rows[i0:i1]
-            t += step
-            if len(seg) < hours * 60 * 0.9:
-                continue
-            tt = t - step
-            first = seg[0]["rooms"]
-            T0 = {rid: v["temp"] for rid, v in first.items() if v.get("temp") is not None and rid in model.rooms}
-            controlled = [r.id for r in ctx["rooms"] if r.unit and r.id in T0]
-            if len(controlled) < 3:
-                continue
-            seg_t = [datetime.fromisoformat(r["t"]) for r in seg]
-
-            def near(x):
-                j = bisect.bisect_left(seg_t, x)
-                return seg[min(j, len(seg) - 1)]
-
-            def outdoor(x):
-                return near(x).get("outdoor")
-
-            def sun(x):
-                s = near(x).get("sun") or {}
-                return hm.sun_from_irradiance(s["elev"], s.get("az"), s.get("ghi"), s.get("dni"), s.get("dhi")) if s.get("elev") is not None and "ghi" in s else {}
-
-            def wts(x, rid):
-                return (near(x)["rooms"].get(rid) or {}).get("prio") or 1.0
-
-            def tgs(x, rid):
-                return (near(x)["rooms"].get(rid) or {}).get("target") or 67.0
-            try:
-                est, res = balance.best_mode(model, list(T0), units, tt, hours, T0, outdoor, sun, wts, tgs, controlled, ctx["settings"],
-                                             offsets=ctx["offsets"], effect_scale=ctx["effect_scale"])
-            except Exception:  # noqa: BLE001 - one odd window must not stop the calibration
-                continue
-            num = den = 0.0
-            for rid in controlled:
-                es = [(r["rooms"][rid]["temp"] - r["rooms"][rid]["target"], r["rooms"][rid].get("prio") or 1.0) for r in seg
-                      if (r["rooms"].get(rid) or {}).get("temp") is not None and r["rooms"][rid].get("target") is not None]
-                if not es:
-                    continue
-                pairs.append((rid, res["rooms"][rid]["rms"], math.sqrt(sum(e * e for e, _ in es) / len(es))))
-                num += sum(w * e * e for e, w in es)
-                den += sum(w for _, w in es)
-            if den:
-                house.append((res["house_error"], math.sqrt(num / den)))
-        cal = balance.calibrate({"rooms": pairs, "house": house})
-        cal["at"] = dt_util.now().isoformat(timespec="seconds")
-        return cal
-
-    async def async_balance_calibrate(self, _now=None):
-        """Nightly: how far above the physics bound is the real house, per room (balance.calibrate)? Uses the last 4 days."""
-        try:
-            ctx = self._balance_setup(dt_util.now())
-            logdir = self.hass.config.path("room_climate_data")
-            since = (dt_util.now() - timedelta(days=4)).strftime("%Y-%m-%d")
-
-            def work():
-                rows = list(datalog.read_rows(logdir, since)) if os.path.isdir(logdir) else []
-                if len(rows) < 600:
-                    raise ValueError("not enough log")
-                return self._balance_calibrate_run(ctx, rows)
-            cal = await self.hass.async_add_executor_job(work)
-            if cal.get("windows", 0) >= 8:
-                self.data["balance_cal"] = cal
-                await self.async_save()
-                _LOGGER.info("balance calibration from %s windows: house scale %s", cal["windows"], cal["house_scale"])
-        except Exception as e:  # noqa: BLE001 - a display extra
-            _LOGGER.warning("balance calibration failed: %s", e)
 
     async def async_set_hold(self, room_id: str, temperature=None, weight=None, hours=None) -> None:
         """Hold a room at a temperature and/or a weight for `hours` (service room_climate.set_hold; the wall screen uses it).
@@ -1868,19 +1684,6 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
         await mgr.async_save()
         connection.send_result(msg["id"], mgr.snapshot())
 
-    @websocket_api.websocket_command({
-        "type": f"{DOMAIN}/balance", vol.Optional("hours", default=8): vol.All(vol.Coerce(float), vol.Range(min=3, max=24)),
-        vol.Optional("mult"): {str: vol.All(vol.Coerce(float), vol.Range(min=0.05, max=20))},
-        vol.Optional("at_h", default=0): vol.All(vol.Coerce(float), vol.Range(min=0, max=24))})
-    @websocket_api.async_response
-    async def ws_balance(hass, connection, msg):
-        """The mixing board: the tracking error each room can get over the next hours for the schedule, and for a mix of room
-        importance (`mult`: room id -> factor on its weight), with the whole-house error."""
-        try:
-            connection.send_result(msg["id"], await mgr.async_balance(msg["hours"], msg.get("mult"), msg["at_h"]))
-        except ValueError as e:
-            connection.send_error(msg["id"], "not_ready", str(e))
-
     @websocket_api.websocket_command({"type": f"{DOMAIN}/metrics", vol.Optional("days", default=7): vol.All(int, vol.Range(min=1, max=30))})
     @websocket_api.async_response
     async def ws_metrics(hass, connection, msg):
@@ -2013,7 +1816,7 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
         hass.async_create_task(mgr.async_fit())
         connection.send_result(msg["id"], {"started": True})
 
-    for fn in (ws_get, ws_set_room, ws_set_control, ws_set_settings, ws_log_client, ws_model, ws_model_history, ws_room_history, ws_opening_save, ws_opening_confirm, ws_opening_delete, ws_metrics, ws_balance, ws_note_add, ws_note_remove, ws_overlay_place, ws_overlay_unplace, ws_fit_model, ws_reload_ml,
+    for fn in (ws_get, ws_set_room, ws_set_control, ws_set_settings, ws_log_client, ws_model, ws_model_history, ws_room_history, ws_opening_save, ws_opening_confirm, ws_opening_delete, ws_metrics, ws_note_add, ws_note_remove, ws_overlay_place, ws_overlay_unplace, ws_fit_model, ws_reload_ml,
                ws_experiment_start, ws_experiment_stop):
         websocket_api.async_register_command(hass, fn)
 
@@ -2061,8 +1864,6 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
     # Then the ML correction, once the physics fit (13 min) is done; its rows are flushed to disk hourly.
     async_track_time_change(hass, mgr.async_train_ml, hour=3, minute=58, second=0)
     async_track_time_change(hass, mgr.async_fit_moisture, hour=4, minute=20, second=0)
-    async_track_time_change(hass, mgr.async_balance_calibrate, hour=4, minute=30, second=0)
-    async_call_later(hass, 240, mgr.async_balance_calibrate)
     async_track_time_interval(hass, mgr.async_flush_ml, timedelta(hours=1))
     async_track_time_interval(hass, mgr.async_check_ml_external, timedelta(minutes=5))
     age = mgr.model_age_h()
