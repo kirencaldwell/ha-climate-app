@@ -57,7 +57,8 @@ def test_calibration_scales_up_an_optimistic_estimate_and_caps_nothing_below_zer
     res = est({"a": 1.0, "b": 1.0}).solve()
     out = balance.calibrated(res, cal)
     assert out["house_error"] > res["house_error"] and out["rooms"]["a"]["bound"] == res["rooms"]["a"]["rms"]
-    assert balance.calibrated(res, None) is res
+    plain = balance.calibrated(res, None)
+    assert plain["house_error"] == res["house_error"] and plain["rooms"]["a"]["bound"] == plain["rooms"]["a"]["rms"]
 
 
 def test_blocks_split_the_window_at_the_cuts():

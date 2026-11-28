@@ -47,7 +47,7 @@ t0 = time.time()
 cal = mgr._balance_calibrate_run(ctx, rows)
 print(f"calibration from {cal['windows']} windows in {time.time() - t0:.1f}s: house scale {cal['house_scale']}, pooled {cal['pooled']}")
 print({r: v for r, v in cal["rooms"].items()})
-mgr.data = dict(cfg, balance_cal=cal)
+mgr.data = dict(cfg, balance_cal=(None if os.environ.get("NOCAL") else cal))
 for mult in (None, {"living_room": 4.0}):
     t0 = time.time()
     out = mgr._balance_run(ctx, 8.0, mult, 0.0)

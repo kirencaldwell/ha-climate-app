@@ -128,14 +128,31 @@ def run_one(job):
     def rms(rid):
         e = [v["temp"] - v["target"] for r in log for k, v in r["rooms"].items() if k == rid]
         return round((sum(x * x for x in e) / len(e)) ** 0.5, 3) if e else None
-    wnum = wden = 0.0
+    wnum = wden = bnum = 0.0
     for r in log:
         for k, v in r["rooms"].items():
             w_ = core.room_priority(next(x for x in rooms if x.id == k), datetime.fromisoformat(r["t"]))
             wnum += w_ * (v["temp"] - v["target"]) ** 2
+            bnum += w_ * (v["temp"] - v["target"])
             wden += w_
+    # how long each unit's runs last (minutes, from the per-minute log), and how often the house is far off
+    runs, peak = [], 0.0
+    for u in log[0]["units"]:
+        cur = 0
+        for r in log:
+            if r["units"][u]["action"] in ("heating", "cooling"):
+                cur += 1
+            elif cur:
+                runs.append(cur); cur = 0
+        if cur:
+            runs.append(cur)
+    errs = [abs(v["temp"] - v["target"]) for r in log for k, v in r["rooms"].items() if k in ("primary_bedroom", "bedroom_3", "kitchen", "living_room", "dining_area")]
+    runs.sort()
     out = {"i": i, "variant": variant, "seconds": round(time.time() - t, 1), "discomfort": res["discomfort"],
            "switches": sw, "chatter": chatter, "worst6h": worst6, "starts": res["compressor_starts"], "energy": res["energy_unit_h"],
+           "house_bias": round(bnum / wden, 3), "unit_runs": len(runs), "median_run_min": runs[len(runs) // 2] if runs else None,
+           "runs_under_10": round(sum(1 for x in runs if x < 10) / len(runs), 3) if runs else None,
+           "err_p95": round(sorted(errs)[int(.95 * (len(errs) - 1))], 2), "err_max": round(max(errs), 2),
            "rms_b3": rms("bedroom_3"), "rms_primary": rms("primary_bedroom"), "house_rms": round((wnum / wden) ** 0.5, 3),
            "b3_night_max": round(max(b3), 2), "b3_night_mean_abs": round(sum(abs(x) for x in b3) / len(b3), 2),
            "main_cold_mean": round(sum(main) / len(main), 2), "worst": res["worst_F"],

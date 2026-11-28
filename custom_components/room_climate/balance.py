@@ -314,7 +314,9 @@ def calibrate(pairs: list) -> dict:
 def calibrated(res: dict, cal: Optional[dict]) -> dict:
     """The solution's per-room and house errors with the real-house calibration applied (the physics bound stays under 'bound')."""
     if not cal:
-        return res
+        out = dict(res)
+        out["rooms"] = {rid: dict(v, bound=v["rms"]) for rid, v in res["rooms"].items()}
+        return out
     out = dict(res)
     rooms = {}
     for rid, v in res["rooms"].items():
