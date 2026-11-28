@@ -31,7 +31,19 @@ const SCHED_KINDS = {
           hint: "The temperature holds until the next point" },
   prio: { key: "priority_schedule", field: "priority", title: "Priority schedule", color: "#b692f6", lo: 0, hi: LADDER.length - 1, grid: 1, fmt: v => `P${v + 1}`, def: r => nearestRung(r.priority),
           enc: w => nearestRung(w), dec: v => LADDER[v],
-          hint: "The priority holds until the next point. Rooms with a higher priority are favoured when the house can't keep every room on target", dash: "2 4" } };
+          hint: "The priority holds until the next point. Rooms with a higher priority are favoured when the house can't keep every room on target" },
+};
+
+const toMin = s => { const [h, m] = s.split(":"); return +h * 60 + +m; };
+const toHHMM = m => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+const fmtTime = m => { const h = Math.floor(m / 60), mm = String(m % 60).padStart(2, "0"); return `${h % 12 || 12}:${mm} ${h < 12 ? "AM" : "PM"}`; };
+const todayIdx = () => (new Date().getDay() + 6) % 7;  // Mon=0
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+// Chart line tiers, so the eye goes to what matters:
+//   main: what really happened (thick, text colour, outlined, drawn on top)
+//   key:  the model's version to compare against it (coloured, medium)
+//   ref:  baselines and context (thin, faded grey)
+const TIERS = { main: { w: 3, op: 1, halo: true }, key: { w: 2.2, op: .95 }, ref: { w: 1.5, op: .6, color: "#8b96a8", dash: "2 4" } };
 const TIER_RANK = { ref: 0, key: 1, main: 2 };
 const HALO = "var(--card-background-color, #121a28)";
 const tier = sr => {
