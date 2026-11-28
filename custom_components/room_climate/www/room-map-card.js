@@ -71,6 +71,15 @@ const CSS = `
 .rc-maps { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
 .rc-maps .rc-map { flex: 1 1 260px; }
 .rc-all .rc-panel { flex: 1 1 100%; }
+.rc-bal-row { padding: 10px 0; border-top: 1px solid var(--divider-color, #ffffff24); }
+.rc-bal-row:first-child { border-top: 0; }
+.rc-bal-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.rc-bal-head b { font-size: 1.02em; }
+.rc-bal-row input[type=range] { width: 100%; margin: 8px 0 6px; accent-color: var(--primary-color, #03a9f4); height: 28px; }
+.rc-barbox { position: relative; height: 12px; border-radius: 6px; background: #ffffff14; }
+.rc-barbox > i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 6px; transition: width .2s; }
+.rc-barbox > u { position: absolute; top: -3px; bottom: -3px; width: 2px; background: #fff; opacity: .85; text-decoration: none; }
+.rc-bal-sum { display: flex; justify-content: space-between; align-items: baseline; padding: 8px 0 2px; font-size: 1.1em; }
 .rc-dial { width: 100%; max-width: 340px; display: block; margin: 0 auto; touch-action: none; user-select: none; -webkit-user-select: none; }
 .rc-dkey { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 2px 0 6px; }
 .rc-dkey .rc-step { background: #ffffff0d; border-radius: 12px; padding: 2px 4px; }
@@ -270,13 +279,14 @@ class RoomMapCard extends HTMLElement {
     if (ut && this._admin) { this._openUnit(ut.dataset.unit); return; }
     const t = e.target.closest("[data-act],[data-room],[data-floor]");
     if (!t || !this._data) return;
-    if (["diag", "model", "ctl", "exp-start", "exp-stop"].includes(t.dataset.act) && !this._admin) return;  // admin view only
+    if (["diag", "model", "balance", "ctl", "exp-start", "exp-stop"].includes(t.dataset.act) && !this._admin) return;  // admin view only
     if (t.dataset.act === "toggle-ops") { this._showOpenings = !this._showOpenings; if (!this._showOpenings) this._mainOp = null; this._render(); return; }
     if (t.dataset.act === "close-room") { this._sel = null; this._render(); return; }
     if (t.dataset.act === "op-close") { this._mainOp = null; this._render(); return; }
     if (t.dataset.act === "ov-place" && this._admin) { this._ovPlace = this._ovPlace === t.dataset.e ? null : t.dataset.e; this._render(); return; }
     if (t.dataset.act === "ov-cancel") { this._ovPlace = null; this._render(); return; }
     if (t.dataset.act === "diag") { this._openDiag(); return; }
+    if (t.dataset.act === "balance") { this._openBalance(); return; }
     if (t.dataset.act === "model") { this._openModel(); return; }
     if (t.dataset.act === "ctl") { this._setControl(t.dataset.u, t.dataset.c); return; }
     if (t.dataset.act === "exp-start") { this._experiment(+t.dataset.h); return; }
@@ -957,7 +967,8 @@ class RoomMapCard extends HTMLElement {
       ${pr ? `<div class="rc-sect"><h4>Most important rooms now</h4>${pr}</div>` : ""}
       <p class="rc-sub" style="margin:12px 0">Tap a room to adjust it.</p>
       ${this._admin ? `<div class="rc-chips" style="display:flex;gap:8px"><button data-act="diag" style="flex:1">Diagnostics</button>
-        <button data-act="model" style="flex:1">Model</button></div>` : ""}`;
+        <button data-act="model" style="flex:1">Model</button>
+        <button data-act="balance" style="flex:1">Balance</button></div>` : ""}`;
   }
 
   // One line for everyone: what the house is doing, how close it is, and the next scheduled change.
@@ -1033,6 +1044,94 @@ class RoomMapCard extends HTMLElement {
       this._metricsAt = Date.now();
       if (!this._sel && !this._modal && this._config.page !== "openings") this._panel();
     } catch (e) { /* keep the old numbers */ } finally { this._metricsBusy = false; }
+  }
+
+
+  // ---- the mixing board: what tracking error can each room get, and what does favouring one room cost the rest? ----
+  _openBalance() {
+    this._closeSchedule();
+    const m = this._modal = document.createElement("div");
+    m.className = "rc-modal";
+    m.innerHTML = `<style>${CSS}</style><div class="rc-sheet" role="dialog" aria-label="Balance">
+      <header><h3>Balance: who can be tracked how well</h3><button data-x="close" aria-label="Close">✕</button></header>
+      <div class="rc-body" data-slot="bal"><p class="rc-sub">Working it out…</p></div>
+      <footer><button data-x="reset">Reset sliders</button><button data-x="close" class="on">Close</button></footer></div>`;
+    document.body.append(m);
+    this._bal = { hours: 8, mult: {}, block: -1, linked: true, data: null, seq: 0, timer: null };
+    m.addEventListener("click", e => {
+      const b = e.target.closest("[data-x],[data-bh],[data-bb],[data-bl]");
+      if (e.target.classList.contains("rc-modal") || (b && b.dataset.x === "close")) { this._closeSchedule(); this._render(); return; }
+      if (!b) return;
+      if (b.dataset.x === "reset") { this._bal.mult = {}; this._balCall(); return; }
+      if (b.dataset.bh) { this._bal.hours = +b.dataset.bh; this._bal.block = -1; this._balCall(); return; }
+      if (b.dataset.bb != null) { this._bal.block = +b.dataset.bb; this._balDraw(); return; }
+      if (b.dataset.bl) { this._bal.linked = !this._bal.linked; this._balDraw(); return; }
+    });
+    m.addEventListener("input", e => {
+      const r = e.target.closest("input[data-room]"); if (!r) return;
+      const B = this._bal, id = r.dataset.room, v = +r.value;           // slider value: log2 of the multiplier
+      const old = Math.log2(B.mult[id] || 1), d = v - old;
+      B.mult[id] = Math.pow(2, v);
+      if (B.linked && B.data) {                                           // zero-sum: what one room gains the others give up
+        const others = Object.keys(B.data.rooms).filter(k => k !== id);
+        others.forEach(k => { const c = Math.max(-2, Math.min(2, Math.log2(B.mult[k] || 1) - d / others.length)); B.mult[k] = Math.pow(2, c); });
+      }
+      this._balDraw(true);
+      clearTimeout(B.timer); B.timer = setTimeout(() => this._balCall(), 250);
+    });
+    this._onKey = e => { if (e.key === "Escape") { this._closeSchedule(); this._render(); } };
+    document.addEventListener("keydown", this._onKey);
+    this._balCall();
+  }
+  async _balCall() {
+    const B = this._bal; if (!B || !this._modal) return;
+    const seq = ++B.seq, mult = {};
+    for (const [k, v] of Object.entries(B.mult)) if (Math.abs(Math.log2(v)) > 0.02) mult[k] = +v.toFixed(3);
+    try {
+      const d = await this._hass.callWS({ type: "room_climate/balance", hours: B.hours, ...(Object.keys(mult).length ? { mult } : {}) });
+      if (seq !== B.seq || !this._modal) return;
+      B.data = d; this._balDraw();
+    } catch (e) {
+      const el = this._modal && this._modal.querySelector('[data-slot="bal"]');
+      if (el && seq === B.seq) el.innerHTML = `<p class="rc-sub">Not ready: ${String(e.message || e).replace(/[<&]/g, "")}</p>`;
+    }
+  }
+  _balDraw(keepSliders = false) {
+    const B = this._bal, el = this._modal && this._modal.querySelector('[data-slot="bal"]'); if (!B || !el || !B.data) return;
+    const d = B.data, blk = B.block >= 0 ? d.blocks[B.block] : null;
+    const fmt = iso => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }).replace(":00", "").replace(" ", "").toLowerCase();
+    const rooms = Object.entries(d.rooms);
+    const val = (rid, r) => { const src = blk ? blk.rooms[rid] : null; return { rms: src ? src.rms : r.rms, allowed: src ? src.allowed : r.allowed, weight: src ? src.weight : r.weight }; };
+    const cust = !!d.custom_house_error;
+    const scale = Math.max(2.5, ...rooms.map(([id, r]) => Math.max(val(id, r).rms, cust ? (r.custom || {}).rms || 0 : 0)));
+    if (keepSliders) {   // while dragging, only move the other sliders and their labels
+      rooms.forEach(([id]) => {
+        const s = el.querySelector(`input[data-room="${id}"]`); if (s && document.activeElement !== s) s.value = Math.log2(B.mult[id] || 1);
+        const l = el.querySelector(`[data-mx="${id}"]`); if (l) l.textContent = "×" + (B.mult[id] || 1).toFixed(2).replace(/\.?0+$/, "");
+      });
+      return;
+    }
+    const chip = (attr, v, on, txt) => `<button ${attr}="${v}" class="${on ? "on" : ""}" style="min-height:40px">${txt}</button>`;
+    const tl = [chip("data-bb", -1, B.block < 0, "All")].concat(d.blocks.map((b, i) => chip("data-bb", i, B.block === i, `${fmt(b.from)}–${fmt(b.to)}`))).join("");
+    const hs = [8, 24].map(h => chip("data-bh", h, B.hours === h, h + " h")).join("");
+    const rows = rooms.map(([id, r]) => {
+      const v = val(id, r), c = cust ? r.custom : null, rms = c ? (blk ? ((blk.rooms[id] || {}).rms ?? c.rms) : c.rms) : v.rms;
+      const col = x => x <= v.allowed ? "#3de0a5" : x <= 2 * v.allowed ? "#ffd166" : "#ff7a45";
+      const mx = B.mult[id] || 1;
+      return `<div class="rc-bal-row"><div class="rc-bal-head"><b>${r.name}</b>
+          <span class="rc-sub" style="margin:0">weight ${+v.weight.toFixed(2)} · allowed ±${v.allowed}° · <span data-mx="${id}">×${mx.toFixed(2).replace(/\.?0+$/, "")}</span></span></div>
+        <input type="range" min="-2" max="2" step="0.05" value="${Math.log2(mx)}" data-room="${id}" aria-label="${r.name} importance">
+        <div class="rc-barbox"><i style="width:${Math.min(100, 100 * rms / scale)}%;background:${col(rms)}"></i><u style="left:${100 * v.allowed / scale}%" title="allowed"></u></div>
+        <div class="rc-sub" style="margin:4px 0 0">predicted <b style="color:${col(rms)}">${rms.toFixed(2)}°</b>${c ? ` <span>(was ${v.rms.toFixed(2)}°)</span>` : ""}
+          <span style="opacity:.7"> · physics limit ${(r.bound ?? r.rms).toFixed(2)}°</span></div></div>`;
+    }).join("");
+    const base = blk ? blk.house_error : d.house_error;
+    el.innerHTML = `<div class="rc-chips" style="margin:0 0 6px">${hs}</div><div class="rc-chips" style="margin:0 0 6px">${tl}</div>
+      <div class="rc-bal-sum"><span>House error</span><b>${base.toFixed(2)}°${cust ? ` → <span style="color:${d.custom_house_error > d.house_error + 0.03 ? "#ff7a45" : "#3de0a5"}">${d.custom_house_error.toFixed(2)}°</span>` : ""}</b></div>
+      <p class="rc-sub" style="margin:0 0 6px">${d.mode === "cool" ? "Cooling" : "Heating"} plan for ${B.hours} h from now. The best the house can do for the schedule's targets and weights; slide a room's importance up and the others give way.</p>
+      <div class="rc-chips" style="margin:0 0 4px"><button data-bl="1" class="${B.linked ? "on" : ""}" style="min-height:40px">Zero-sum: ${B.linked ? "on" : "off"}</button></div>
+      ${rows}
+      <p class="rc-sub" style="margin:10px 0 0;font-size:.85em">${d.calibrated ? `Scaled to how this house has really performed (${d.cal_windows} windows from the last days). ` : "Not yet scaled to the real house: these are the model's limits. "}White tick: the error the weight allows. Green: within it. Predictions assume the model is right and units can modulate smoothly.</p>`;
   }
 
   _openDiag() {
