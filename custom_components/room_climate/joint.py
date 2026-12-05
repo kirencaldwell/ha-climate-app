@@ -20,6 +20,11 @@ horizon, hard floor/ceiling, hot misses count extra, a small pull toward target,
 + a charge for every unit start and every compressor start (cycling) + a little for energy and for changing a unit's
 pattern + a charge for switching heat <-> cool (with a margin, so a near tie doesn't flip the house).
 
+Prediction. By default the thermal model (model.py) simulates each candidate plan. With `learned` (learned.py: the
+learned house model, trained on the log), the candidate's commands per 15-minute block go to that model instead, which
+predicts how much each unit runs and every room's temperature; the cost is the same. A learned prediction that is
+missing a scored room or moves a room more than LEARNED_MAX_F in the horizon raises, and the caller falls back to physics.
+
 Pure Python.
 """
 from __future__ import annotations
@@ -36,6 +41,10 @@ except ImportError:  # offline (sim, tests, tools)
     import core  # type: ignore
     import model as hm  # type: ignore
     import optimizer  # type: ignore
+
+
+LEARNED_MAX_F = 15.0  # a learned prediction that moves a room further than this in 2 h is not believed
+LEARNED_ON = 0.25     # a unit counts as running in a block (for the start costs) from this run fraction
 
 
 @dataclass
@@ -119,10 +128,11 @@ class JointPlanner:
     def plan(self, m: hm.HouseModel, rooms: list, units: list, temps: dict, now: datetime, house: core.HouseState,
              running: dict, outdoor, sun_at, settings: core.Settings = core.Settings(), ignore=(), fixed=None,
              lagged=None, fans=None, masses=None, offsets=None, leak_scale=None, effect_scale=None,
-             unit_temps=None, comp=None, fixed_pattern=None, fixed_mode=None) -> JointPlan:
+             unit_temps=None, comp=None, fixed_pattern=None, fixed_mode=None, learned=None) -> JointPlan:
         """`fixed_pattern` (unit id -> option labels per block, e.g. a previous plan's `pattern`): evaluate just that pattern in
         `fixed_mode` (default the house's mode) and return its cost, with no search (to compare register / door configurations
-        cheaply). A label "run1" means a unit's first run option."""
+        cheaply). A label "run1" means a unit's first run option.
+        `learned` = (LearnedHouse, state) predicts instead of the thermal model; state = mpc.Shadow.learned_state()."""
         js = self.js
         fixed = fixed or {}
         blocks, k = [], 0
@@ -168,6 +178,52 @@ class JointPlanner:
         zone = {u.id: [r for r in scored if r.unit == u.id] for u in known}
         evals = [0]
         cache = {}
+        if learned is not None:
+            lm, ls = learned
+            lmode = {"heat": 0, "cool": 1, "dry": 2, "fan_only": 3, "off": 4}
+            lidx = {uid: j for j, uid in enumerate(lm.units)}
+            missing = [r.id for r in scored if r.id not in lm.rooms]
+            if missing:
+                raise ValueError(f"the learned model has no {', '.join(missing)}")
+            per15 = [max(1, (b - a) * js.step_min // 15) for a, b in blocks]  # learned 15-min blocks in each planner block
+            if sum(per15) > lm.nb:
+                raise ValueError(f"the learned model covers {lm.nb * 15} min, the plan {sum(per15) * 15}")
+            lout, lsun = [], []
+            for (a, b), k15 in zip(blocks, per15):
+                n15 = (b - a) // k15
+                for q in range(k15):
+                    seg = range(a + q * n15, a + (q + 1) * n15)
+                    lout.append(sum(outdoor_seq[i] for i in seg) / len(seg))
+                    lsun.append(sum(1000.0 * (sun_seq[i] or {}).get("h", 0.0) for i in seg) / len(seg))
+
+        def learned_rollout(block_cmds):
+            """block_cmds: per planner block, unit id -> (mode, setpoint, fan). -> (traj per model step, outputs per step)."""
+            plan15 = []
+            for bi, k15 in enumerate(per15):
+                row = []
+                for uid in lm.units:
+                    md, sp, fan = block_cmds[bi].get(uid, ("off", None, None))
+                    row.append((lmode.get(md, 4), sp, 1.0 if fan in (None, "auto") else 0.0))
+                plan15 += [row] * k15
+            runs = []
+            pr = lm.rollout(ls["T0"], ls["T15"], ls["T30"], ls["past_runs"], ls["since"], ls["running"], ls["minute"],
+                            plan15, lout, lsun, steps=len(plan15), runs=runs)
+            names = lm.names
+            ki = {r.id: names.index(r.id) for r in scored}
+            for r in scored:
+                k = ki[r.id]
+                for v in pr:
+                    if v[k] != v[k] or abs(v[k] - ls["T0"][k]) > LEARNED_MAX_F:
+                        raise ValueError(f"learned prediction for {r.id} not believable ({v[k]})")
+            traj, outs = [], []
+            for i in range(n_steps):  # every model step, linear between the 15-min block ends
+                tm = (i + 1) * js.step_min / 15.0
+                q = min(len(pr) - 1, int(tm - 1e-9)); f = tm - q
+                lo = ls["T0"] if q == 0 else pr[q - 1]
+                hi = pr[q]
+                traj.append({r.id: lo[ki[r.id]] + (hi[ki[r.id]] - lo[ki[r.id]]) * min(1.0, f) for r in scored})
+                outs.append({uid: runs[q][lidx[uid]] for uid in lm.units if uid in m.units})
+            return traj, outs
 
         def sp_for(u, mode, reading, run, gap=None):
             if reading is None:
@@ -188,6 +244,7 @@ class JointPlanner:
             run = dict(run_now)
             opts = opts_for(mode)
             traj, outs, first_sp, first_fan = [], [], {}, {}
+            block_cmds = []
             for bi, (a, b) in enumerate(blocks):
                 sps, fan_now, bmodes = {}, dict(fans or {}), dict(modes_by_unit)
                 for u in known:
@@ -205,7 +262,7 @@ class JointPlanner:
                         if bi == 0:
                             first_sp[u.id], first_fan[u.id] = sps[u.id], None
                         continue
-                    rd = unit_temps.get(u.id) if (bi == 0 and unit_temps and unit_temps.get(u.id) is not None) \
+                    rd = unit_temps.get(u.id) if ((bi == 0 or learned is not None) and unit_temps and unit_temps.get(u.id) is not None) \
                         else hm.unit_reading(m, u.id, cur)
                     sps[u.id] = sp_for(u, mode, rd, runb, gap)
                     if runb and fan:
@@ -213,12 +270,17 @@ class JointPlanner:
                     if bi == 0:
                         first_sp[u.id], first_fan[u.id] = sps[u.id], (fan if runb else None)
                 sps.update({uid: f[1] for uid, f in fixed.items()})
+                if learned is not None:
+                    block_cmds.append({uid: (bmodes.get(uid, "off"), sps.get(uid), fan_now.get(uid)) for uid in m.units})
+                    continue
                 tr, ou, run = hm.rollout(m, cur, bmodes, sps, run, outdoor_seq[a:b], sun_seq[a:b], dt_h, 1, lag,
                                          None, fans=fan_now, masses=mass, offsets=offsets, leak_scale=leak_scale,
                                          effect_scale=effect_scale, comp=comp_state)
                 traj += tr
                 outs += ou
                 cur = tr[-1]
+            if learned is not None:
+                traj, outs = learned_rollout(block_cmds)
             c = 0.0
             for i, tk in enumerate(traj):
                 for r in scored:
@@ -229,8 +291,9 @@ class JointPlanner:
                 c += js.energy_cost * sum(abs(y) for y in outs[i].values()) * dt_h
             on = {uid: run_now.get(uid, False) for uid in m.units}
             comp_on = any(on.values())
+            thr = LEARNED_ON if learned is not None else 1e-9
             for i in range(n_steps):
-                now_on = {uid: abs(outs[i].get(uid, 0.0)) > 1e-9 for uid in m.units}
+                now_on = {uid: abs(outs[i].get(uid, 0.0)) > thr for uid in m.units}
                 for uid in m.units:
                     if now_on[uid] and not on[uid]:
                         c += js.unit_start_cost

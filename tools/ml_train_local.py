@@ -143,6 +143,36 @@ def evaluate(rows, eval_days, pure=None):
         {str(h): len(err["physics"][h]) for h in mlmodel.HORIZONS}
 
 
+def learned_nightly(force=False):
+    """The learned house model the planner predicts with (learned.py): scored on the last 2 days held out, then trained on
+    everything, exported to pure-Python JSON and pushed, if the held-out 2 h rollouts beat "nothing changes" at every horizon."""
+    import subprocess
+    py, data = sys.executable, os.path.join(MIRROR, "room_climate_data")
+    common = [os.path.join(HERE, "learned_house.py"), "--data", data, "--trees", "60", "--lr", "0.2"]
+    out = {}
+    try:
+        rep = os.path.join(WORK, "learned_report.json")
+        subprocess.run([py] + common + ["--test-days", "2", "--report", rep], check=True, capture_output=True, text=True, timeout=3600)
+        sc = json.load(open(rep))["rmse_F"]
+        out["held_out"] = sc
+        ok = all(v["learned"] == v["learned"] and v["learned"] < v["nothing"] for v in sc.values())
+        print("learned house model, held out 2 days: " + ", ".join(f"{h} min {v['learned']:.2f} (nothing {v['nothing']:.2f})"
+                                                                  for h, v in sc.items()), flush=True)
+        if not (ok or force):
+            out["push"] = "not pushed: it does not beat nothing-changes at every horizon"
+            print(out["push"], flush=True)
+            return out
+        pk, js = os.path.join(WORK, "learned.pkl"), os.path.join(WORK, "room_climate_learned.json")
+        subprocess.run([py] + common + ["--test-days", "0", "--save", pk], check=True, capture_output=True, text=True, timeout=3600)
+        r = subprocess.run([py, os.path.join(HERE, "learned_export.py"), pk, js, "--push"], capture_output=True, text=True, timeout=600)
+        out["push"] = (r.stdout + r.stderr).strip()[-400:]
+        print("learned push:", out["push"], flush=True)
+    except Exception as e:  # noqa: BLE001 - never stop the rest of the nightly job
+        out["error"] = f"{type(e).__name__}: {e}"
+        print("learned house model failed:", out["error"], flush=True)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sync", action="store_true")
@@ -227,6 +257,8 @@ def main():
             print("push:", report["blend"]["push"], flush=True)
         elif a.push:
             print("not pushed: the walk-forward does not show it clearly better", flush=True)
+    if a.push or a.push_force:
+        report["learned"] = learned_nightly(a.push_force)
     json.dump(report, open(os.path.join(WORK, "report.json"), "w"), indent=1)
     with open(os.path.join(WORK, "history.jsonl"), "a") as f:
         f.write(json.dumps({k: report[k] for k in ("at", "rows_rebuilt", "rows_live", "walk_forward")}) + "\n")

@@ -95,6 +95,12 @@ class ShadowPlanner:
         self.points: deque = deque()  # (t_eval, room, horizon_min, predicted F): for charts
         self.readings: dict = {}  # room -> deque[(t, F)]
         self.inlets: dict = {}  # unit id -> deque[(t, F)]: the unit's own (inlet) sensor, for the ML features
+        # The learned house model (learned.py), when loaded: the joint planner predicts with it (setting model_predictor).
+        self.learned = None
+        self.learned_error: str = None   # why the last plan fell back to physics (None: it used the learned model, or none is loaded)
+        self.learned_used: bool = False  # whether the last joint plan was made with the learned model
+        self.runlog: dict = {}           # unit id -> deque[(t, 1/0)]: running, one per minute, last 75 min (its inputs)
+        self.run_changed: dict = {}      # unit id -> when it last started or stopped
         self.lagged: dict = {}  # unit id -> effective output now (model.step), followed from what the units really do
         self.masses: dict = {}  # room id -> its mass temperature now (rooms with a mass state), followed from readings
         self.comp: dict = {"h": 0.0}  # hours the shared compressor has been running (any unit running): for the start-up pulse
@@ -216,6 +222,56 @@ class ShadowPlanner:
                                        + (f" (its reported state is only ~{100 * sure:.0f}% sure: check it)" if sure < 0.7 else "")}
         return out
 
+    def learned_state(self, now: datetime, temps: dict, actual: dict) -> dict:
+        """The learned model's inputs now: every temperature now, 15 and 30 min ago (rooms, then the units' own readings, in
+        its order), each unit's run fraction in the last four 15-min blocks, minutes since it last started or stopped, and
+        whether it runs. A missing room is NaN; a missing past reading is the current one (no trend)."""
+        lm = self.learned
+
+        def at(d, minutes):
+            if not d:
+                return None
+            target = now - timedelta(minutes=minutes)
+            val = None
+            for t, v in d:
+                if t > target:
+                    break
+                val = v
+            return val if val is not None else d[0][1]
+        nan = float("nan")
+        T0, T15, T30 = [], [], []
+        for r in lm.rooms:
+            v = temps.get(r)
+            d = self.readings.get(r)
+            T0.append(nan if v is None else float(v))
+            T15.append(T0[-1] if v is None or at(d, 15) is None else float(at(d, 15)))
+            T30.append(T0[-1] if v is None or at(d, 30) is None else float(at(d, 30)))
+        room_mean = [x for x in T0 if x == x]
+        room_mean = sum(room_mean) / len(room_mean) if room_mean else 65.0
+        for u in lm.units:
+            a = actual.get(u) or {}
+            d = self.inlets.get(u)
+            v = a.get("temp")
+            v = float(v) if v is not None else room_mean
+            T0.append(v)
+            T15.append(float(at(d, 15)) if at(d, 15) is not None else v)
+            T30.append(float(at(d, 30)) if at(d, 30) is not None else v)
+        past = []
+        for q in range(4):  # the blocks ending 45, 30, 15 and 0 min ago
+            lo, hi = now - timedelta(minutes=60 - 15 * q), now - timedelta(minutes=45 - 15 * q)
+            row = []
+            for u in lm.units:
+                xs = [v for t, v in self.runlog.get(u, ()) if lo < t <= hi]
+                row.append(sum(xs) / len(xs) if xs else (1.0 if (actual.get(u) or {}).get("running") else 0.0))
+            past.append(row)
+        since = []
+        for u in lm.units:
+            ch = self.run_changed.get(u)
+            since.append(240.0 if ch is None else min(240.0, (now - ch).total_seconds() / 60))
+        running = [1.0 if (actual.get(u) or {}).get("running") else 0.0 for u in lm.units]
+        return {"T0": T0, "T15": T15, "T30": T30, "past_runs": past, "since": since, "running": running,
+                "minute": now.hour * 60 + now.minute + now.second / 60}
+
     def set_correct(self, on: bool):
         """Switch the observer's feedback on or off (a setting, so it can be tried and reverted without a restart)."""
         if bool(on) == self.correct:
@@ -246,6 +302,15 @@ class ShadowPlanner:
                     d.append((now, a["temp"]))
                 while d and now - d[0][0] > timedelta(minutes=45):
                     d.popleft()
+        for uid, a in (actual or {}).items():
+            on = 1.0 if a.get("running") else 0.0
+            d = self.runlog.setdefault(uid, deque())
+            if d and d[-1][1] != on:
+                self.run_changed[uid] = now
+            if not d or (now - d[-1][0]).total_seconds() >= 55:
+                d.append((now, on))
+            while d and now - d[0][0] > timedelta(minutes=75):
+                d.popleft()
         if self.model is None or actual is None:
             return
         try:
@@ -462,10 +527,23 @@ class ShadowPlanner:
         js.setpoint_actuator = settings.setpoint_actuator
         self.auto_hvac = settings.auto_hvac
         running = {u: bool(a.get("running")) for u, a in actual.items()}
-        p = self.joint.plan(self.model, rooms, units, temps, now, self.jhouse, running, outdoor, sun_at, settings,
-                            ignore=set(ignore), fixed=fixed, lagged=dict(self.lagged),
-                            fans={u: a.get("fan") for u, a in actual.items()}, masses=dict(self.masses),
-                            comp=dict(self.comp), **self.corrections())
+        kw = dict(ignore=set(ignore), fixed=fixed, lagged=dict(self.lagged), fans={u: a.get("fan") for u, a in actual.items()},
+                  masses=dict(self.masses), comp=dict(self.comp), **self.corrections())
+        p, self.learned_used = None, False
+        if getattr(settings, "model_predictor", "learned") == "learned" and self.learned is not None:
+            prev = self.joint.prev
+            try:
+                lst = self.learned_state(now, temps, actual)
+                p = self.joint.plan(self.model, rooms, units, temps, now, self.jhouse, running, outdoor, sun_at, settings,
+                                    learned=(self.learned, lst), unit_temps={u: a.get("temp") for u, a in actual.items()}, **kw)
+                self.learned_used, self.learned_error = True, None
+            except Exception as e:  # noqa: BLE001 - the physics model plans instead; say why
+                self.learned_error = f"{type(e).__name__}: {e}"
+                self.joint.prev = prev
+        elif self.learned is None:
+            self.learned_error = None
+        if p is None:
+            p = self.joint.plan(self.model, rooms, units, temps, now, self.jhouse, running, outdoor, sun_at, settings, **kw)
         mode = self.jhouse.mode
         from_off = mode not in ("heat", "cool")
         if from_off:
@@ -514,7 +592,7 @@ class ShadowPlanner:
                 auto = self.auto_hvac and lab.startswith("sp@") and not (from_off or p.mode != mode)
                 self.decision[u.id] = {"mode": mode, "setpoint": setpoints.get(u.id), "fan": fans.get(u.id),
                                        "run": lab.startswith(("run", "sp@")), "hvac": "auto" if auto else None}
-        self.live_reason = f"joint: {p.reason}"
+        self.live_reason = f"joint{' (learned)' if self.learned_used else ''}: {p.reason}"
 
     def _project(self, now, temps, actual, outdoor, sun_at, horizon_min=120, step_min=10):
         """What the model expects over the next 2 h if every unit keeps its current mode and setpoint."""
@@ -727,6 +805,8 @@ class ShadowPlanner:
                 "at": self.jplan_at.isoformat(), "ms": self.jplan_ms, "house": self.jhouse.mode, "mode": self.jplan.mode,
                 "reason": self.jplan.reason, "cost": round(self.jplan.cost, 3), "pattern": self.jplan.pattern,
                 "fans": self.jplan.fans, "flips_24h": len(self.jflips), "error": self.jerror},
+            "learned": {"loaded": self.learned is not None, "used": self.learned_used, "error": self.learned_error,
+                        "meta": getattr(self.learned, "meta", None)},
             "observer": self.observer.to_state(),
             "ml": {"corrector": self.corrector is not None, "rows_waiting": len(self.ml_rows),
                    "enabled": {k: v for k, v in (self.corrector.enabled.items() if self.corrector else [])}},

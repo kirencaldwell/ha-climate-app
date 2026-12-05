@@ -93,6 +93,7 @@ class Settings:
     # units' own AUTO mode did not switch between heating and cooling in the 11-12 experiment, so the mode is ours to set.
     unit_fan_auto: bool = True  # units under model control keep their fan on "auto": the unit scales it with how hard it is working
     setpoint_actuator: bool = True
+    model_predictor: str = "learned"  # what the joint planner predicts with: "learned" (learned.py, when its file is loaded) or "physics"
     auto_hvac: bool = False  # send hvac mode "auto" instead of heat/cool with the setpoint (it will not switch modes for us)
     joint_unit_start_cost: float = 1.5
     joint_compressor_start_cost: float = 4.0
