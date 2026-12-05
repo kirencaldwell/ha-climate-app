@@ -431,10 +431,11 @@ class RoomMapCard extends HTMLElement {
       }
       const open = s === "on", gone = !s || s === "unavailable" || s === "unknown";
       if (o.kind === "presence") {
-        const c = gone ? "#8a94a6" : open ? "#ff8a5c" : "#3de0a5", w = open ? 1 : .55;
-        const arc = r => `<path d="M${p.x - r * .8 * z} ${p.y - r * .6 * z}A${r * z} ${r * z} 0 0 1 ${p.x - r * .8 * z} ${p.y + r * .6 * z}M${p.x + r * .8 * z} ${p.y - r * .6 * z}A${r * z} ${r * z} 0 0 0 ${p.x + r * .8 * z} ${p.y + r * .6 * z}" fill="none" stroke="${c}" stroke-width="${.8 * z}" stroke-linecap="round" stroke-opacity="${w}"/>`;
+        const c = gone ? "#8a94a6" : open ? "#ff8a5c" : "#3de0a5", fill = open ? c : "none";
+        // a person (head and shoulders): solid when someone is detected, an outline when the room is clear
         return `<g><title>${label}: ${gone ? "no reading" : open ? "presence detected" : "clear"}</title><circle cx="${p.x}" cy="${p.y}" r="${4.8 * z}" fill="${c}" fill-opacity=".14" stroke="${c}" stroke-width="${.6 * z}"/>
-          <circle cx="${p.x}" cy="${p.y}" r="${1.1 * z}" fill="${c}"/>${arc(2.4)}${gone ? "" : arc(3.6)}</g>`;
+          <g fill="${fill}" stroke="${c}" stroke-width="${.7 * z}" stroke-linejoin="round" ${gone ? 'stroke-opacity=".7"' : ""}><circle cx="${p.x}" cy="${p.y - 1.6 * z}" r="${1.25 * z}"/>
+          <path d="M${p.x - 2.5 * z} ${p.y + 3 * z}A${2.5 * z} ${2.4 * z} 0 0 1 ${p.x + 2.5 * z} ${p.y + 3 * z}Z"/></g></g>`;
       }
       const c = gone ? "#8a94a6" : open ? "#ff8a5c" : "#3de0a5";
       const leaf = open ? `<line x1="${p.x - 2 * z}" y1="${p.y + 3.4 * z}" x2="${p.x - 2 * z + 4.6 * z * Math.cos(1.2)}" y2="${p.y + 3.4 * z - 4.6 * z * Math.sin(1.2)}" stroke="${c}" stroke-width="${1.2 * z}" stroke-linecap="round"/>`
