@@ -14,6 +14,7 @@
  *               room_popup: true                  # a tapped room opens in a pop-up card (default on with compact)
  *               compact: true                     # everyday view without the Heat pumps tiles / Most important rooms; a tapped room still opens
  *               overlays: [{entity, kind: button|contact|presence, floor, label}]   # read-only markers placed from the admin view
+ *               room_alerts: [{entity, room, color}]   # a room's outline turns `color` (default yellow) while the entity is on; `room` is its id or name
  * Rooms without a `unit` are monitor-only (shown in blue on the tech theme).
  */
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -397,6 +398,15 @@ class RoomMapCard extends HTMLElement {
         <text x="${cx}" y="${cy + (small ? 3.5 : 5.5) * k}" text-anchor="middle" font-size="${(small ? 4 : 6) * k}" font-weight="600" fill="${col}">${txt}</text>
         ${small ? "" : `<text x="${cx}" y="${cy + 10 * k}" text-anchor="middle" font-size="${2.6 * k}" fill="${ink}" fill-opacity=".55">${ctl ? "TARGET " + live.target + "°" : "MONITOR ONLY"}${live.rh != null ? " · " + Math.round(live.rh) + "% RH" : ""}</text>`}</g>`;
     }).join("");
+    // room_alerts: an outline over the room while a binary sensor is on (read-only; taps pass through to the room)
+    const COLORS = { yellow: "#ffd166", orange: "#ff8a5c", red: "#ff4d4f", green: "#3de0a5", blue: "#3fa9ff" };
+    const hs = (this._hass || {}).states || {};
+    const alerts = (this._config.room_alerts || []).filter(a => (hs[a.entity] || {}).state === "on").map(a => {
+      const want = String(a.room || "").toLowerCase(), r = rooms.find(x => x.id.toLowerCase() === want || String(x.name || "").toLowerCase() === want);
+      if (!r || !r.shape) return "";
+      const sh = r.shape, c = COLORS[a.color || "yellow"] || a.color || COLORS.yellow;
+      return `<rect pointer-events="none" x="${sh.x}" y="${sh.y}" width="${sh.w}" height="${sh.h}" rx="${1 * k}" fill="${c}" fill-opacity=".08" stroke="${c}" stroke-width="${1.8 * k}"><title>${String(a.label || r.name || "").replace(/[<&"]/g, "")} · someone is here</title></rect>`;
+    }).join("");
     const unitMarks = !this._admin ? "" : (d.unit_markers || []).filter(m => m.floor === F).map(m => {
       const ud = (d.units || []).find(x => x.id === m.unit) || {}, live = (d.units_live || {})[m.unit] || {};
       const c = live.mode === "heat" ? palette.hot : live.mode === "cool" ? palette.cold : "#3de0a5", w = Math.max(m.w, 12), h = Math.max(m.h, 12);
@@ -408,7 +418,7 @@ class RoomMapCard extends HTMLElement {
     const compass = rot == null ? "" : `<g transform="translate(${vb[0] + vb[2] - 8 * k} ${vb[1] + 8 * k}) rotate(${rot})" fill="${ink}" opacity=".7">
         <path d="M0 -6 L2.5 2 L0 0.5 L-2.5 2 Z" transform="scale(${k})"/>
         <text y="${-7 * k}" text-anchor="middle" font-size="${3.5 * k}" transform="rotate(${-rot} 0 ${-7 * k})">N</text></g>`;
-    return `<svg viewBox="${vb.join(" ")}" data-map="1" data-fl="${F}" style="${tech ? "border-radius:10px;" : ""}${this._ovPlace ? "cursor:crosshair" : ""}">${bg}${shapes}${this._showOpenings ? this._openingMarks(k, F) : ""}${unitMarks}${this._overlayMarks(ovs, where, k, F)}${compass}</svg>`;
+    return `<svg viewBox="${vb.join(" ")}" data-map="1" data-fl="${F}" style="${tech ? "border-radius:10px;" : ""}${this._ovPlace ? "cursor:crosshair" : ""}">${bg}${shapes}${alerts}${this._showOpenings ? this._openingMarks(k, F) : ""}${unitMarks}${this._overlayMarks(ovs, where, k, F)}${compass}</svg>`;
   }
 
   // Overlays from the card config: read-only markers for other entities, drawn where the owner placed them. kind "contact" (a door
