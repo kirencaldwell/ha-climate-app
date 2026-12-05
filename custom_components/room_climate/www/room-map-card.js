@@ -13,7 +13,7 @@
  *               floor_order: [2, 3, 1]            # order for floors: all (default ascending by floor number)
  *               room_popup: true                  # a tapped room opens in a pop-up card (default on with compact)
  *               compact: true                     # everyday view without the Heat pumps tiles / Most important rooms; a tapped room still opens
- *               overlays: [{entity, kind: button|contact, floor, label}]   # read-only markers placed from the admin view
+ *               overlays: [{entity, kind: button|contact|presence, floor, label}]   # read-only markers placed from the admin view
  * Rooms without a `unit` are monitor-only (shown in blue on the tech theme).
  */
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -412,7 +412,7 @@ class RoomMapCard extends HTMLElement {
   }
 
   // Overlays from the card config: read-only markers for other entities, drawn where the owner placed them. kind "contact" (a door
-  // contact: open / closed) or "button" (e.g. the alarm panel: tap opens its keypad in HA's more-info dialog).
+  // contact: open / closed), "presence" (a presence sensor: someone detected / clear) or "button" (e.g. the alarm panel: tap opens its keypad in HA's more-info dialog).
   _overlayMarks(ovs, where, k, F) {
     const st = (this._hass || {}).states || {};
     return ovs.map(o => {
@@ -430,6 +430,12 @@ class RoomMapCard extends HTMLElement {
           <path d="M${p.x - 1.7 * z} ${p.y - 0.2 * z}V${p.y - 1.8 * z}a${1.7 * z} ${1.7 * z} 0 0 1 ${3.4 * z} 0${armed ? `V${p.y - 0.2 * z}` : `V${p.y - 1.2 * z}`}" fill="none" stroke="${c}" stroke-width="${.9 * z}" stroke-linecap="round"/></g>`;
       }
       const open = s === "on", gone = !s || s === "unavailable" || s === "unknown";
+      if (o.kind === "presence") {
+        const c = gone ? "#8a94a6" : open ? "#ff8a5c" : "#3de0a5", w = open ? 1 : .55;
+        const arc = r => `<path d="M${p.x - r * .8 * z} ${p.y - r * .6 * z}A${r * z} ${r * z} 0 0 1 ${p.x - r * .8 * z} ${p.y + r * .6 * z}M${p.x + r * .8 * z} ${p.y - r * .6 * z}A${r * z} ${r * z} 0 0 0 ${p.x + r * .8 * z} ${p.y + r * .6 * z}" fill="none" stroke="${c}" stroke-width="${.8 * z}" stroke-linecap="round" stroke-opacity="${w}"/>`;
+        return `<g><title>${label}: ${gone ? "no reading" : open ? "presence detected" : "clear"}</title><circle cx="${p.x}" cy="${p.y}" r="${4.8 * z}" fill="${c}" fill-opacity=".14" stroke="${c}" stroke-width="${.6 * z}"/>
+          <circle cx="${p.x}" cy="${p.y}" r="${1.1 * z}" fill="${c}"/>${arc(2.4)}${gone ? "" : arc(3.6)}</g>`;
+      }
       const c = gone ? "#8a94a6" : open ? "#ff8a5c" : "#3de0a5";
       const leaf = open ? `<line x1="${p.x - 2 * z}" y1="${p.y + 3.4 * z}" x2="${p.x - 2 * z + 4.6 * z * Math.cos(1.2)}" y2="${p.y + 3.4 * z - 4.6 * z * Math.sin(1.2)}" stroke="${c}" stroke-width="${1.2 * z}" stroke-linecap="round"/>`
         : `<line x1="${p.x - 2.6 * z}" y1="${p.y + 3.4 * z}" x2="${p.x + 2.6 * z}" y2="${p.y + 3.4 * z}" stroke="${c}" stroke-width="${1.4 * z}" stroke-linecap="round"/>`;
