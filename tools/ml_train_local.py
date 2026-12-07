@@ -34,7 +34,12 @@ def read_logs(d):
     rows = []
     for p in sorted(glob.glob(os.path.join(d, "room_climate_data", "*.jsonl*"))):
         raw = gzip.open(p, "rt").read() if p.endswith(".gz") else open(p).read()
-        rows += [json.loads(x) for x in raw.splitlines() if x.startswith("{")]
+        for x in raw.splitlines():
+            if x.startswith("{"):
+                try:
+                    rows.append(json.loads(x))
+                except ValueError:  # a line half-written when the file was copied (today's log is still growing)
+                    pass
     rows.sort(key=lambda r: r["t"])
     return rows
 

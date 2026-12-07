@@ -33,9 +33,15 @@ def load_days(path):
     for f in sorted(glob.glob(os.path.join(path, "*.jsonl*"))):
         day = os.path.basename(f).split(".")[0]
         opener = gzip.open if f.endswith(".gz") else open
+        rows = []
         try:
-            rows = [json.loads(l) for l in opener(f, "rt") if l.strip()]
-        except Exception:
+            for l in opener(f, "rt"):
+                if l.strip():
+                    try:
+                        rows.append(json.loads(l))
+                    except ValueError:  # a half-written line (the day's log was copied while being written)
+                        pass
+        except (OSError, EOFError):
             continue
         if len(rows) > len(days.get(day, [])):
             days[day] = rows
