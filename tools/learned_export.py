@@ -31,18 +31,24 @@ def main():
     import pickle
     M = pickle.load(open(src, "rb"))
     d = {"rooms": M["rooms"], "units": M["units"], "blocks": len(M["room_models"]),
-         "unit_models": [trees_of(m) for m in M["unit_models"]], "room_models": [trees_of(m) for m in M["room_models"]],
+         "unit_models": [trees_of(m) for m in M["unit_models"]],
+         # the hybrid's trees only correct its linear part: under another name, so a learned.py from before it refuses the file
+         ("room_trees" if M.get("linear") else "room_models"): [trees_of(m) for m in M["room_models"]],
          "meta": {"exported": time.strftime("%Y-%m-%dT%H:%M:%S"), **M.get("meta", {})}}
+    if M.get("linear"):
+        d["linear"] = [[{"i": [int(q) for q in np.flatnonzero(np.abs(c) > 1e-9)], "c": [float(v) for v in c[np.abs(c) > 1e-9]], "b": float(b0)}
+                        for c, b0 in zip(C, b)] for C, b in M["linear"]]
+    room = d.get("room_models") or d["room_trees"]
     with open(dst, "w") as f:
         json.dump(d, f, separators=(",", ":"))
     print(f"wrote {dst}: {os.path.getsize(dst) / 1024:.0f} KiB, "
-          f"{sum(len(m['trees']) for m in d['unit_models'] + d['room_models'])} trees")
+          f"{sum(len(m['trees']) for m in d['unit_models'] + room)} trees")
 
     # check: the pure-Python trees give the sklearn predictions on random inputs
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "custom_components", "room_climate"))
     import learned
     rng = np.random.default_rng(0); worst = 0.0
-    for est, js in list(zip(M["unit_models"], d["unit_models"])) + list(zip(M["room_models"], d["room_models"])):
+    for est, js in list(zip(M["unit_models"], d["unit_models"])) + list(zip(M["room_models"], room)):
         nf = est.n_features_in_
         X = rng.normal(0, 3, size=(200, nf)); X[:, :] += rng.choice([0, 1, 65], size=(1, nf))
         p0 = est.predict(X); t = learned.Trees(js)

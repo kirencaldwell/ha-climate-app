@@ -146,6 +146,32 @@ def room_x(T, tr15, tr30, blocks, out, sun, hs, hc, k, nT):
     return np.concatenate([oh, [T[k], tr15[k], tr30[k], out - T[k], sun], nb, blocks.ravel(), [hs, hc]])
 
 
+GAP_MAX = 6.0   # F: asking for more than this doesn't make a unit work harder
+
+
+def unit_gap(heat, sp, reading):
+    """How hard a unit is asked to work in its mode (F, 0..GAP_MAX): setpoint against its own reading at the block's start."""
+    d = np.nan_to_num(np.asarray(sp, float) - np.asarray(reading, float), nan=0.0)
+    return np.clip(d if heat else -d, 0.0, GAP_MAX)
+
+
+def room_x2(T, tr15, tr30, blocks, gaps, out, sun, k, nT):
+    """room_x without the clock (it learned the schedule's routine: "the room stops cooling at 6 am", heater or not), plus each
+    block's run fraction times how hard the unit was asked to work: on/off alone hides a factor 2-3 in output."""
+    return np.concatenate([room_x(T, tr15, tr30, blocks, out, sun, 0.0, 0.0, k, nT)[:-2], gaps.ravel()])
+
+
+def linear_fit(A, y, lo, hi, w, ridge=3.0):
+    """Weighted ridge with signed coefficients -> (coefficients, intercept)."""
+    from scipy.optimize import lsq_linear
+    W = w / w.sum(); mu = W @ A; ym = W @ y; sd = np.sqrt(W @ (A - mu) ** 2); use = sd > 1e-6
+    q = np.sqrt(W * len(y)); B = (A[:, use] - mu[use]) / sd[use]; n = int(use.sum())
+    M = np.vstack([B * q[:, None], np.sqrt(ridge * len(y) / 1000) * np.eye(n)])
+    c = np.zeros(A.shape[1])
+    c[use] = lsq_linear(M, np.concatenate([(y - ym) * q, np.zeros(n)]), bounds=(lo[use], hi[use])).x / sd[use]
+    return c, float(ym - mu @ c)
+
+
 def unit_rows(L, i, j):
     s = slice(i + 1, i + STEP + 1)
     if L.mode[i, j] < 0 or np.isnan(L.run[s, j]).any() or np.isnan(L.T[i, len(L.rooms) + j]):
@@ -159,7 +185,7 @@ def unit_rows(L, i, j):
     return x, float(np.mean(L.run[s, j]))
 
 
-def room_rows(L, i, hb):
+def room_rows(L, i, hb, gaps=False):
     """Training rows for horizon (hb + 1) * STEP minutes from minute i."""
     nT = L.T.shape[1]; h = (hb + 1) * STEP
     if np.isnan(L.out[i:i + h + 1]).any() or np.isnan(L.run[i + 1:i + h + 1]).any():
@@ -170,12 +196,19 @@ def room_rows(L, i, hb):
     for s_ in range(hb + 1):
         w = slice(i + s_ * STEP + 1, i + (s_ + 1) * STEP + 1)
         blocks[0, :, s_] = L.runH[w].mean(axis=0); blocks[1, :, s_] = L.runC[w].mean(axis=0)
+    if gaps:
+        g = np.zeros((2, len(L.units), NB)); nr = len(L.rooms)
+        for s_ in range(hb + 1):
+            t = i + s_ * STEP
+            g[0, :, s_] = blocks[0, :, s_] * unit_gap(True, L.sp[t + 2], L.T[t, nr:])   # + 2: a command just sent shows a minute later
+            g[1, :, s_] = blocks[1, :, s_] * unit_gap(False, L.sp[t + 2], L.T[t, nr:])
     hs, hc = L.hour(i); rows = []
     o, sn = L.out[i + 1:i + h + 1].mean(), L.sun[i + 1:i + h + 1].mean()
     for k in range(nT):
         if np.isnan(T[k]) or np.isnan(f[k]) or np.isnan(tr30[k]):
             continue
-        rows.append((room_x(T, tr15, tr30, blocks, o, sn, hs, hc, k, nT), f[k] - T[k], k))
+        x = room_x2(T, tr15, tr30, blocks, g, o, sn, k, nT) if gaps else room_x(T, tr15, tr30, blocks, o, sn, hs, hc, k, nT)
+        rows.append((x, f[k] - T[k], k))
     return rows
 
 
@@ -183,14 +216,15 @@ def fit(model_factory, X, Y):
     return model_factory().fit(np.array(X), np.array(Y))
 
 
-def rollout(L, i, unit_models, room_models, steps, oracle=False, plan=None):
-    """Predict every temperature at the end of each of `steps` 15-minute blocks from minute i. Commands: the ones really
+def rollout(L, i, unit_models, room_models, steps, oracle=False, plan=None, linear=None):
+    """`linear` (per horizon: coefficients per temperature, intercepts): the hybrid design, see train_rooms. Predict every temperature at the end of each of `steps` 15-minute blocks from minute i. Commands: the ones really
     sent, or `plan` (mode, setpoint) per block and unit. The unit models give each block's run fraction from the
     temperatures predicted at its start; the room models predict each horizon directly from all the blocks so far."""
     nr, nu = len(L.rooms), len(L.units); nT = nr + nu
     T0 = L.T[i]; tr15, tr30 = T0 - L.T[i - 15], T0 - L.T[i - 30]
     hs0, hc0 = L.hour(i)
     blocks = np.zeros((2, nu, NB))         # [heating, cooling] run fraction per unit and block
+    gaps = np.zeros((2, nu, NB))           # the same times how hard each was asked to work (hybrid design)
     past = [np.nanmean(L.run[i - 59 + 15 * q:i - 44 + 15 * q], axis=0) for q in range(4)]   # the 4 blocks before i
     since = L.since[i].copy(); running = L.run[i].copy()
     preds = []; prev = L.T[i - 15]
@@ -198,7 +232,7 @@ def rollout(L, i, unit_models, room_models, steps, oracle=False, plan=None):
         t = i + s_ * STEP
         T = T0 if s_ == 0 else preds[-1]
         Tprev = prev if s_ == 0 else (T0 if s_ == 1 else preds[-2])
-        hs, hc = L.hour(t)
+        hs, hc = L.hour(t) if linear is None else (0.0, 0.0)
         hist = past + [blocks[0, :, q] + blocks[1, :, q] for q in range(s_)]
         for j in range(nu):
             w = slice(t + 1, t + STEP + 1)
@@ -211,15 +245,74 @@ def rollout(L, i, unit_models, room_models, steps, oracle=False, plan=None):
             x = unit_x(j, mode, sp, L.fan_auto[t, j], rd, rd - Tprev[nr + j], hist[-1][j], np.mean([b_[j] for b_ in hist[-4:]]),
                        since[j], running[j], float(np.nanmean(L.out[t + 1:t + STEP + 1])), hs, hc)   # the block's mean, as a forecast gives it
             blocks[0 if mode == 0 else 1, j, s_] = float(np.clip(unit_models[j].predict(np.array([x]))[0], 0.0, 1.0))
+        for j in range(nu):
+            sp = plan[s_][j][1] if plan is not None else L.sp[t + 2, j]
+            gaps[0, j, s_] = blocks[0, j, s_] * unit_gap(True, sp, T[nr + j]); gaps[1, j, s_] = blocks[1, j, s_] * unit_gap(False, sp, T[nr + j])
         for j in range(nu):                       # crude: count a start/stop when the run fraction crosses one half
             on = blocks[0, j, s_] + blocks[1, j, s_] > 0.5
             since[j] = 0.0 if on != (running[j] > 0.5) else min(since[j] + STEP, 240)
             running[j] = 1.0 if on else 0.0
         h = (s_ + 1) * STEP
         o, sn = np.nanmean(L.out[i + 1:i + h + 1]), np.nanmean(L.sun[i + 1:i + h + 1])
+        if linear is not None:
+            X = np.nan_to_num(np.array([room_x2(T0, tr15, tr30, blocks, gaps, o, sn, k, nT) for k in range(nT)]), nan=0.0)
+            C, b = linear[s_]
+            preds.append(T0 + (X * C).sum(1) + b + room_models[s_].predict(X)); continue
         X = [room_x(T0, tr15, tr30, blocks, o, sn, hs0, hc0, k, nT) for k in range(nT)]
         preds.append(T0 + room_models[s_].predict(np.nan_to_num(np.array(X), nan=0.0)))
     return preds
+
+
+def starts_of(L, j, lo, hi, gap=60):
+    """Minutes in [lo, hi) where unit j starts heating after at least 30 min off and then runs most of the next hour, no unit cooling."""
+    out = []
+    for i in range(max(lo, 60), min(hi, L.n - HORIZON - 1)):
+        if L.runH[i + 1, j] == 1 and np.nansum(L.runH[i - 30:i + 1, j]) == 0 and np.nanmean(L.runH[i + 1:i + 61, j]) >= 0.6 \
+                and np.nansum(L.runC[i - 60:i + 61]) == 0 and (not out or i - out[-1] > gap):
+            out.append(i)
+    return out
+
+
+def start_check(L, predict, lo, hi):
+    """"Does it know the heaters work?": per unit, over its real heating starts in [lo, hi): the change an hour later of the
+    room it warms most, real and as predicted (with the run fractions that really happened). -> unit: {room, starts, real, learned}."""
+    nr = len(L.rooms); out = {}
+    for j, u in enumerate(L.units):
+        st = [i for i in starts_of(L, j, lo, hi) if not np.isnan(L.out[i:i + HORIZON]).any() and not np.isnan(L.run[i:i + 61]).any()]
+        if not st:
+            continue
+        real = np.array([L.T[i + 60, :nr] - L.T[i, :nr] for i in st]); pred = np.array([predict(i)[60 // STEP - 1][:nr] - L.T[i, :nr] for i in st])
+        ok = (~np.isnan(real)).mean(0) > 0.8
+        if not ok.any():
+            continue
+        k = int(np.argmax([np.nanmean(real[:, q]) if ok[q] else -9.0 for q in range(nr)]))   # the room it warms most
+        m = ~np.isnan(real[:, k])
+        out[u] = {"room": L.rooms[k], "starts": int(m.sum()), "real": float(real[m, k].mean()), "learned": float(pred[m, k].mean())}
+    return out
+
+
+def train_rooms(L, cut, gbr, half):
+    """The hybrid room models, one per horizon: per temperature a signed linear response (heating only warms, cooling only cools; in
+    proportion to run time and to how hard the unit works), then trees for what that leaves. Recent days weigh more (half
+    as much every `half` days back): units, vents and furniture change. -> (trees, [(coefficients, intercepts)])."""
+    nT, nu = L.T.shape[1], len(L.units); b0 = nT + 5 + nT; n2 = nu * NB
+    sign = np.array([0] * b0 + [1] * n2 + [-1] * n2 + [1] * n2 + [-1] * n2)
+    lo, hi = np.where(sign > 0, 0.0, -np.inf), np.where(sign < 0, 0.0, np.inf)
+    trees, linear = [], []
+    for hb in range(NB):
+        X, Y, K, I = [], [], [], []
+        for i in range(60, cut - (hb + 1) * STEP - 1, 10):
+            for x, y, k in room_rows(L, i, hb, gaps=True):
+                X.append(x); Y.append(y); K.append(k); I.append(i)
+        X = np.nan_to_num(np.array(X), nan=0.0); Y = np.array(Y); K = np.array(K); w = 0.5 ** ((cut - np.array(I)) / 1440 / half)
+        C, b, base = np.zeros((nT, X.shape[1])), np.zeros(nT), np.zeros(len(Y))
+        for k in range(nT):
+            m = K == k
+            if m.sum() > 500:
+                C[k], b[k] = linear_fit(X[m], Y[m], lo, hi, w[m]); base[m] = X[m] @ C[k] + b[k]
+        trees.append(gbr(list(sign)).fit(X, Y - base, sample_weight=w)); linear.append((C, b))
+    print(f"hybrid room models trained ({len(Y)} rows at the longest horizon)")
+    return trees, linear
 
 
 def physics_rollout(L, i, hm, m, steps):
@@ -256,6 +349,8 @@ def main():
     ap.add_argument("--physics", help="room_climate_model.json: score the physics model on the same windows")
     ap.add_argument("--trees", type=int, default=300, help="boosting iterations per model (fewer = faster on the Green)")
     ap.add_argument("--lr", type=float, default=0.06)
+    ap.add_argument("--design", choices=("hybrid", "clock"), default="hybrid", help="clock: the first design (trees only, with the hour)")
+    ap.add_argument("--half", type=float, default=14.0, help="hybrid: a day this many days back weighs half")
     ap.add_argument("--repo", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
     a = ap.parse_args()
     from sklearn.ensemble import HistGradientBoostingRegressor
@@ -264,7 +359,8 @@ def main():
     L = Log(load_days(a.data))
     nr, nu = len(L.rooms), len(L.units); nT = nr + nu
     cut = L.n - a.test_days * 1440
-    print(f"{L.n // 1440} days, temperatures {L.names}")
+    hybrid = a.design == "hybrid"
+    print(f"{L.n // 1440} days, temperatures {L.names}, design {a.design}")
 
     # 1. unit models
     unit_models = []
@@ -273,20 +369,23 @@ def main():
         for i in range(60, L.n - STEP - 1, 5):
             r = unit_rows(L, i, j)
             if r:
-                (tr if i < cut - STEP else te if i >= cut else []).append(r)
+                if hybrid:
+                    r[0][-2:] = [0.0, 0.0]       # no clock
+                (tr if i < cut - STEP else te if i >= cut else []).append(r + (i,))
         cst = [0] * len(tr[0][0]); cst[len(MODES)] = 1   # more work to do in its mode -> never runs less
-        m = fit(lambda: gbr(cst), [x for x, _ in tr], [y for _, y in tr])
+        w = 0.5 ** ((cut - np.array([i for *_, i in tr])) / 1440 / a.half) if hybrid else None
+        m = gbr(cst).fit(np.array([r[0] for r in tr]), np.array([r[1] for r in tr]), sample_weight=w)
         unit_models.append(m)
         if not te:
             continue
-        yt = np.array([y for _, y in te]); pt = np.clip(m.predict(np.array([x for x, _ in te])), 0, 1)
-        naive = np.array([x[len(MODES) + 4] for x, _ in te])          # "it keeps running as much as in the last 15 min"
+        yt = np.array([r[1] for r in te]); pt = np.clip(m.predict(np.array([r[0] for r in te])), 0, 1)
+        naive = np.array([r[0][len(MODES) + 4] for r in te])          # "it keeps running as much as in the last 15 min"
         print(f"unit {u:12s} run fraction over 15 min: RMSE learned {np.sqrt(np.mean((yt - pt) ** 2)):.3f}  "
               f"vs same-as-last-15-min {np.sqrt(np.mean((yt - naive) ** 2)):.3f}  (mean run {yt.mean():.2f}, n={len(yt)})")
 
     # 2. room models, one per horizon
-    room_models = []
-    for hb in range(NB):
+    room_models, linear = train_rooms(L, cut, gbr, a.half) if hybrid else ([], None)
+    for hb in range(0 if hybrid else NB):
         Xtr, Ytr = [], []
         for i in range(60, cut - (hb + 1) * STEP, 10):
             for x, y, k in room_rows(L, i, hb):
@@ -297,7 +396,8 @@ def main():
             cst[b0 + q] = 1                       # heating never cools any room
             cst[b0 + nu * NB + q] = -1            # cooling never warms any room
         room_models.append(fit(lambda: gbr(cst), np.nan_to_num(np.array(Xtr), nan=0.0), Ytr))
-    print(f"room models trained ({len(Ytr)} rows at the longest horizon)")
+    if not hybrid:
+        print(f"room models trained ({len(Ytr)} rows at the longest horizon)")
 
     # 3. score: roll out 2 h from every half hour of the test days with the commands really sent
     steps = HORIZON // STEP
@@ -311,8 +411,8 @@ def main():
     for i in range(cut + 60, L.n - HORIZON - 1, 30):
         if np.isnan(L.T[i]).all() or np.isnan(L.out[i:i + HORIZON]).any() or (L.mode[i:i + HORIZON] < 0).any():
             continue
-        traj = rollout(L, i, unit_models, room_models, steps)
-        tro = rollout(L, i, unit_models, room_models, steps, oracle=True)
+        traj = rollout(L, i, unit_models, room_models, steps, linear=linear)
+        tro = rollout(L, i, unit_models, room_models, steps, oracle=True, linear=linear)
         trp = physics_rollout(L, i, hm, pm, steps) if pm else None
         for h in (30, 60, 120):
             p, y = traj[h // STEP - 1], L.T[i + h]
@@ -329,8 +429,12 @@ def main():
                 err[h].append(p[k] - y[k]); base[h].append(L.T[i, k] - y[k])
                 per.setdefault((L.rooms[k], h), []).append((p[k] - y[k], L.T[i, k] - y[k]))
     rm = lambda v: float(np.sqrt(np.mean(np.square(v)))) if v else float("nan")
+    starts = start_check(L, lambda i: rollout(L, i, unit_models, room_models, 60 // STEP, oracle=True, linear=linear), cut, L.n) if a.test_days else {}
+    for u, v in starts.items():
+        print(f"heating starts, {u}: {v['room']} an hour later really {v['real']:+.2f}, predicted {v['learned']:+.2f} F ({v['starts']} starts)")
     if a.report:
-        json.dump({"at": datetime.now().astimezone().isoformat(timespec="seconds"), "test_days": a.test_days,
+        json.dump({"design": a.design, "starts": starts,
+                   "at": datetime.now().astimezone().isoformat(timespec="seconds"), "test_days": a.test_days,
                    "rmse_F": {str(h): {"learned": rm(err[h]), "nothing": rm(base[h]), "physics": rm(phy[h]) if phy[h] else None,
                                        "n": len(err[h])} for h in (30, 60, 120)}}, open(a.report, "w"), indent=1)
     print("\nrollout from the real commands (F RMSE, rooms):")
@@ -355,7 +459,7 @@ def main():
                 for j in range(nu):
                     L.mode[t, j] = MODES.index("heat") if j == j_on else MODES.index("off")
                     L.sp[t, j] = L.T[i, nr + j] + 4.0
-            return rollout(L, i, unit_models, room_models, steps)[-1]
+            return rollout(L, i, unit_models, room_models, steps, linear=linear)[-1]
         off = np.array([scenario(i, -1) for i in starts]) if starts else None
         for j, u in enumerate(L.units if starts else []):
             on = np.array([scenario(i, j) for i in starts])
@@ -367,7 +471,7 @@ def main():
     if a.save:
         import pickle
         with open(a.save, "wb") as f:
-            pickle.dump({"rooms": L.rooms, "units": L.units, "unit_models": unit_models, "room_models": room_models}, f)
+            pickle.dump({"rooms": L.rooms, "units": L.units, "unit_models": unit_models, "room_models": room_models, "linear": linear}, f)
         print("saved", a.save)
 
 

@@ -6,11 +6,16 @@ Two parts, in 15-minute blocks:
 - one model per unit: from the command (mode, setpoint, fan) and the unit's state, the fraction of the block it runs;
 - one model per horizon (15, 30, ... min): every temperature's change from now, given each unit's heating and cooling
   run fraction in every block up to that horizon.
+
+A file with "linear" is the hybrid design: per temperature a signed linear response (heating can only warm, in proportion to run
+time and to how hard the unit was asked to work) plus trees for the rest, and no clock anywhere (with it, the model had learned the
+schedule's routine: that rooms stop cooling at 6 am by themselves). Files without it are read as before.
 """
 from __future__ import annotations
 
 import math
 
+GAP_MAX = 6.0  # as in tools/learned_house.py
 MODES = ("heat", "cool", "dry", "fan_only", "off")
 STEP = 15
 
@@ -45,7 +50,8 @@ class LearnedHouse:
         self.names = self.rooms + ["unit:" + u for u in self.units]
         self.nb = d["blocks"]
         self.unit_models = [Trees(m) for m in d["unit_models"]]
-        self.room_models = [Trees(m) for m in d["room_models"]]
+        self.linear = [[(list(zip(k["i"], k["c"])), k["b"]) for k in h] for h in d["linear"]] if d.get("linear") else None
+        self.room_models = [Trees(m) for m in (d["room_trees"] if self.linear else d["room_models"])]
         self.meta = d.get("meta", {})
 
     @staticmethod
@@ -78,12 +84,13 @@ class LearnedHouse:
         since = list(since); running = list(running)
         ang = 2 * math.pi * minute_of_day / 1440
         hs0, hc0 = math.sin(ang), math.cos(ang)
+        gheat = [[0.0] * NB for _ in range(nu)]; gcool = [[0.0] * NB for _ in range(nu)]
         preds = []
         for s in range(steps):
             T = T0 if s == 0 else preds[-1]
             Tp = T15 if s == 0 else (T0 if s == 1 else preds[-2])
             a2 = 2 * math.pi * ((minute_of_day + s * STEP) % 1440) / 1440
-            hs, hc = math.sin(a2), math.cos(a2)
+            hs, hc = (math.sin(a2), math.cos(a2)) if self.linear is None else (0.0, 0.0)
             this = [0.0] * nu
             for j in range(nu):
                 mode, sp, fan = plan[s][j]
@@ -95,6 +102,8 @@ class LearnedHouse:
                 y = min(1.0, max(0.0, self.unit_models[j].predict(x)))
                 (heat if mode == 0 else cool)[j][s] = y
                 this[j] = y
+                g = 0.0 if sp is None or rd != rd else (sp - rd if mode == 0 else rd - sp)
+                (gheat if mode == 0 else gcool)[j][s] = y * min(GAP_MAX, max(0.0, g))
             hist.append(this)
             if runs is not None:
                 runs.append([heat[j][s] - cool[j][s] for j in range(nu)])
@@ -105,6 +114,16 @@ class LearnedHouse:
             blocks = [v for row in heat for v in row] + [v for row in cool for v in row]
             o = sum(outdoor[:s + 1]) / (s + 1); sn = sum(sun[:s + 1]) / (s + 1)
             m = self.room_models[s]
+            if self.linear is not None:
+                blocks += [v for row in gheat for v in row] + [v for row in gcool for v in row]
+                row = []
+                for k, (co, b) in enumerate(self.linear[s]):
+                    if T0[k] != T0[k]:
+                        row.append(T0[k]); continue
+                    x = self._room_x(T0, tr15, tr30, blocks, o, sn, 0.0, 0.0, k)[:-2]
+                    row.append(T0[k] + b + sum(c * x[q] for q, c in co) + m.predict(x))
+                preds.append(row)
+                continue
             preds.append([T0[k] + m.predict(self._room_x(T0, tr15, tr30, blocks, o, sn, hs0, hc0, k)) if T0[k] == T0[k] else T0[k]
                           for k in range(len(T0))])
         return preds

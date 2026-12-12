@@ -148,23 +148,38 @@ def evaluate(rows, eval_days, pure=None):
         {str(h): len(err["physics"][h]) for h in mlmodel.HORIZONS}
 
 
+def starts_ok(starts, min_starts=4, share=0.6):
+    """Does the model know the heaters work? For every unit with enough held-out heating starts that really warmed its room by 0.5 F or
+    more in an hour, it must predict at least `share` of that. A model that doesn't leaves rooms cold: heating looks useless to the
+    planner (12-11: the Primary bedroom). -> (ok, what failed)."""
+    bad = [f"{u}: {v['room']} really {v['real']:+.2f} F in an hour, predicted {v['learned']:+.2f}" for u, v in (starts or {}).items()
+           if v["starts"] >= min_starts and v["real"] >= 0.5 and not v["learned"] >= share * v["real"]]
+    return not bad, "; ".join(bad)
+
+
 def learned_nightly(force=False):
-    """The learned house model the planner predicts with (learned.py): scored on the last 2 days held out, then trained on
-    everything, exported to pure-Python JSON and pushed, if the held-out 2 h rollouts beat "nothing changes" at every horizon."""
+    """The learned house model the planner predicts with (learned.py): scored on the last 7 days held out, then trained on
+    everything, exported to pure-Python JSON and pushed, if the held-out 2 h rollouts beat "nothing changes" at every horizon and
+    it predicts what the heaters do (starts_ok)."""
     import subprocess
     py, data = sys.executable, os.path.join(MIRROR, "room_climate_data")
     common = [os.path.join(HERE, "learned_house.py"), "--data", data, "--trees", "60", "--lr", "0.2"]
     out = {}
     try:
         rep = os.path.join(WORK, "learned_report.json")
-        subprocess.run([py] + common + ["--test-days", "2", "--report", rep], check=True, capture_output=True, text=True, timeout=3600)
-        sc = json.load(open(rep))["rmse_F"]
+        subprocess.run([py] + common + ["--test-days", "7", "--report", rep], check=True, capture_output=True, text=True, timeout=3600)
+        full = json.load(open(rep)); sc = full["rmse_F"]
+        out["starts"] = full.get("starts"); s_ok, s_bad = starts_ok(full.get("starts"))
         out["held_out"] = sc
         ok = all(v["learned"] == v["learned"] and v["learned"] < v["nothing"] for v in sc.values())
-        print("learned house model, held out 2 days: " + ", ".join(f"{h} min {v['learned']:.2f} (nothing {v['nothing']:.2f})"
+        print("learned house model, held out 7 days: " + ", ".join(f"{h} min {v['learned']:.2f} (nothing {v['nothing']:.2f})"
                                                                   for h, v in sc.items()), flush=True)
         if not (ok or force):
             out["push"] = "not pushed: it does not beat nothing-changes at every horizon"
+            print(out["push"], flush=True)
+            return out
+        if not (s_ok or force):
+            out["push"] = f"not pushed: it underrates the heating ({s_bad})"
             print(out["push"], flush=True)
             return out
         pk, js = os.path.join(WORK, "learned.pkl"), os.path.join(WORK, "room_climate_learned.json")
