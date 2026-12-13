@@ -1073,8 +1073,13 @@ class Manager:
             if not r.sensor:
                 continue
             t = core.target_temp(r, now)
-            bl, ab = core.room_band(core.room_priority(r, now), s)
-            targets[r.id] = {"name": r.name, "unit": r.unit, "target": t, "band": [t - bl, t + ab],
+            w = core.room_priority(r, now)
+            if core.dont_care(w):
+                band = list(core.hard_limits(w, s))  # don't care: anything inside the wide limits
+            else:
+                bl, ab = core.room_band(w, s)
+                band = [t - bl, t + ab]
+            targets[r.id] = {"name": r.name, "unit": r.unit, "target": t, "band": band,
                              "prio": core.room_priority(r, now)}
         today = {}
         for ud in self.data["units"]:
@@ -1572,7 +1577,7 @@ class Manager:
             rh = self._humidity(next((x for x in self.data["rooms"] if x["id"] == r.id), {}))
             out["live"][r.id] = {"temp": val, "rh": rh, "dew": (None if rh is None or val is None else round(moisture.dew_point_f(val, rh) or 0, 1)),
                                  "target": core.target_temp(r, now), "priority": w,
-                                 "allowable": round(core.allowable_error(w, core.settings_from(self.data.get("settings")).allowable_ref_f), 2),
+                                 "allowable": None if core.dont_care(w) else round(core.allowable_error(w, core.settings_from(self.data.get("settings")).allowable_ref_f), 2),
                                  "mode": c.mode if c else "off", "reason": c.reason if c else ""}
         try:  # the whole-house tracking error, and each room's share of it
             rooms_now = [_room_from_dict(rd) for rd in self.data["rooms"]]

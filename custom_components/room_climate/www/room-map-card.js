@@ -20,19 +20,22 @@
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const TEMP_MIN = 55, TEMP_MAX = 85;  // schedule editor range (F)
 // The chart editor edits either schedule: what each point's value is, its range and gridlines, and how it's shown.
-// What the user sees is a PRIORITY from 1 (lowest) to 9 (highest): which rooms are favoured when the house can't please everyone.
-// Internally each priority is a planner weight (this ladder, by index); the numbers have no meaning outside the planner.
-const LADDER = [0.5, 1, 2, 3, 4, 5, 10, 25, 100];
-const nearestRung = w => LADDER.reduce((b, v, i) => Math.abs(Math.log(v / w)) < Math.abs(Math.log(LADDER[b] / w)) ? i : b, 0);
-const prio = w => nearestRung(w) + 1;      // a weight's priority level, 1..9
-const pipsOn = w => Math.min(5, Math.ceil(Math.log2(w + 1)));
-const pipsHtml = w => `<span class="rc-pips" title="Priority ${prio(w)} of 9">${[1, 2, 3, 4, 5].map(n => `<b class="${n <= pipsOn(w) ? "on" : ""}"></b>`).join("")}</span>`;
+// What the user sees is one of three TIERS: don't care (nobody is using the room: only 55-80 F is kept, and it doesn't
+// count toward heating vs cooling), care, and really care. Internally each tier is a planner weight (this ladder, by
+// index). Older weights (0.5, 1, 5, 25 ...) still work and show as the nearest tier: under 5 is "care".
+const LADDER = [0, 2, 10];
+const PRIO_TIERS = ["Don't care", "Care", "Really care"];
+const TIER_HINT = "Don't care: nobody is using it (kept between 55 and 80°, and it never makes the house switch between heating and cooling). Care: kept near its target. Really care: kept close, ahead of other rooms";
+const nearestRung = w => !(w > 0) ? 0 : w < 5 ? 1 : 2;
+const prio = w => PRIO_TIERS[nearestRung(w)];   // a weight's tier, by name
+const pipsOn = w => [0, 1, 3][nearestRung(w)];
+const pipsHtml = w => `<span class="rc-pips" title="${prio(w)}">${[1, 2, 3].map(n => `<b class="${n <= pipsOn(w) ? "on" : ""}"></b>`).join("")}</span>`;
 const SCHED_KINDS = {
   temp: { key: "schedule", field: "temp", title: "Schedule", color: "#3fa9ff", lo: TEMP_MIN, hi: TEMP_MAX, grid: 5, fmt: v => `${v}°`, def: r => r.default_temp,
           hint: "The temperature holds until the next point" },
-  prio: { key: "priority_schedule", field: "priority", title: "Priority schedule", color: "#b692f6", lo: 0, hi: LADDER.length - 1, grid: 1, fmt: v => `P${v + 1}`, def: r => nearestRung(r.priority),
+  prio: { key: "priority_schedule", field: "priority", title: "Priority schedule", color: "#b692f6", lo: 0, hi: LADDER.length - 1, grid: 1, fmt: v => PRIO_TIERS[v], def: r => nearestRung(r.priority),
           enc: w => nearestRung(w), dec: v => LADDER[v],
-          hint: "The priority holds until the next point. Rooms with a higher priority are favoured when the house can't keep every room on target" },
+          hint: "Each point holds until the next. " + TIER_HINT },
 };
 
 const toMin = s => { const [h, m] = s.split(":"); return +h * 60 + +m; };
@@ -679,8 +682,8 @@ class RoomMapCard extends HTMLElement {
       <details class="rc-sect"${this._advOpen ? " open" : ""} data-adv="1"><summary style="cursor:pointer;padding:10px 0;color:var(--secondary-text-color,#9aa7b8)">Advanced: default temperature and priority</summary>
         <div class="rc-row"><span class="rc-lbl">Default temp</span>${step("def", room.default_temp)}</div>
         <div class="rc-row"><span class="rc-lbl">${(room.priority_schedule || []).length ? "Default priority" : "Priority"}</span>
-          <div class="rc-chips" title="1 (lowest) to 9 (highest): which rooms are favoured when the house can't please everyone">${LADDER.map((n, i) => `<button data-act="prio" data-v="${n}" class="${i === nearestRung(+room.priority) ? "on" : ""}">${i + 1}</button>`).join("")}</div></div>
-        <p class="rc-sub" style="margin:0 0 6px">Priority now ${prio(pnow)} of 9</p>
+          <div class="rc-chips" title="${TIER_HINT}">${LADDER.map((n, i) => `<button data-act="prio" data-v="${n}" class="${i === nearestRung(+room.priority) ? "on" : ""}">${PRIO_TIERS[i]}</button>`).join("")}</div></div>
+        <p class="rc-sub" style="margin:0 0 6px">Now: ${prio(pnow)}</p>
         <p class="rc-sub" style="margin:8px 0">Priority schedule today: ${ptoday || "none — the default priority applies"}</p>
         <button data-act="psched" style="width:100%">Edit priority schedule…</button></details>`;
     this._roomHist(room.id);
@@ -712,10 +715,10 @@ class RoomMapCard extends HTMLElement {
     const w = LADDER[P.w], read = live.temp;
     const lbl = (x, y, t, c) => `<text x="${x}" y="${y}" text-anchor="middle" font-size="11" fill="${c}" fill-opacity=".8">${t}</text>`;
     return ring(rT, CT, fT(P.t), fT(live.target), read == null ? null : fT(read), dT) + ring(rW, CW, fW(P.w), fW(nearestRung(live.priority ?? room.priority)), null, dW) +
-      lbl(60, 262, `${TEMP_MIN}°`, CT) + lbl(240, 262, `${TEMP_MAX}°`, CT) + lbl(86, 238, "1", CW) + lbl(214, 238, `${LADDER.length}`, CW) +
+      lbl(60, 262, `${TEMP_MIN}°`, CT) + lbl(240, 262, `${TEMP_MAX}°`, CT) + lbl(86, 238, "don't", CW) + lbl(214, 238, "really", CW) +
       `<text x="150" y="146" text-anchor="middle" font-size="44" font-weight="600" fill="currentColor">${read == null ? "—" : read.toFixed(1) + "°"}</text>
        <text x="150" y="170" text-anchor="middle" font-size="15" fill="${dT ? CT : "currentColor"}" fill-opacity="${dT ? 1 : .7}">target ${Math.round(P.t)}°${dT ? " (new)" : ""}</text>
-       <text x="150" y="190" text-anchor="middle" font-size="13" fill="${dW ? CW : "currentColor"}" fill-opacity="${dW ? 1 : .7}">priority ${prio(w)}${dW ? " (new)" : ""}</text>`;
+       <text x="150" y="190" text-anchor="middle" font-size="13" fill="${dW ? CW : "currentColor"}" fill-opacity="${dW ? 1 : .7}">${prio(w).toLowerCase()}${dW ? " (new)" : ""}</text>`;
   }
   _holdBox(room, live) {
     const P = this._pending(room, live), dT = Math.abs(P.t - live.target) > 0.01, dW = P.w !== nearestRung(live.priority ?? room.priority);
@@ -740,8 +743,8 @@ class RoomMapCard extends HTMLElement {
       <details class="rc-sect"${this._advOpen ? " open" : ""} data-adv="1"><summary style="cursor:pointer;padding:10px 0;color:var(--secondary-text-color,#9aa7b8)">Advanced: default temperature and priority</summary>
         <div class="rc-row"><span class="rc-lbl">Default temp</span>${stepT("def", room.default_temp)}</div>
         <div class="rc-row"><span class="rc-lbl">${(room.priority_schedule || []).length ? "Default priority" : "Priority"}</span>
-          <div class="rc-chips" title="1 (lowest) to 9 (highest): which rooms are favoured when the house can't please everyone">${LADDER.map((n, i) => `<button data-act="prio" data-v="${n}" class="${i === nearestRung(+room.priority) ? "on" : ""}">${i + 1}</button>`).join("")}</div></div>
-        <p class="rc-sub" style="margin:0 0 6px">Priority now ${prio(pnow)} of 9</p></details>`;
+          <div class="rc-chips" title="${TIER_HINT}">${LADDER.map((n, i) => `<button data-act="prio" data-v="${n}" class="${i === nearestRung(+room.priority) ? "on" : ""}">${PRIO_TIERS[i]}</button>`).join("")}</div></div>
+        <p class="rc-sub" style="margin:0 0 6px">Now: ${prio(pnow)}</p></details>`;
   }
   // The 15 s refresh of an open room pop-up: update the dial, the hold box and the chart in place. Rebuilding the whole panel
   // collapsed the history section and reset its scroll.

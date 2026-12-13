@@ -215,3 +215,12 @@ if __name__ == "__main__":
             traceback.print_exc()
     print(f"{len(fns) - bad} passed, {bad} failed")
     sys.exit(1 if bad else 0)
+
+
+def test_band_cost_matches_the_controllers_room_cost_for_a_dont_care_room():
+    s = core.Settings()
+    r = core.Room("r", "R", "u", priority=0, default_temp=67)
+    for t in (50.0, 56.0, 67.0, 74.5, 79.0, 83.0):
+        c, h = core.room_costs(r, t, None, NIGHT, s)
+        assert abs(optimizer.band_cost(t, 67, 0, s) - (c + h)) < 1e-9, t
+    assert optimizer.band_cost(74.5, 67, 0, s) == 0.0 and optimizer.band_cost(83.0, 67, 0, s) > 0

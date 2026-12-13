@@ -5,7 +5,7 @@ Mitsubishi unit's own sensor and its 70-75°F-minded auto mode.
 
 - `custom_components/room_climate/core.py` – pure control logic (schedules, priority weighting, hysteresis, min run/off times, sensor-offset compensation). No HA imports.
 - `custom_components/room_climate/__init__.py` – HA integration: persisted rooms/units, 60 s loop + reacts to sensor updates, websocket API (`room_climate/get`, `room_climate/set_room`), publishes `room_climate.<room>` states.
-- `custom_components/room_climate/www/room-map-card.js` – Lovelace card: floorplan map, click a room, set default temp, priority (1-5), schedule, temporary hold.
+- `custom_components/room_climate/www/room-map-card.js` – Lovelace card: floorplan map, click a room, set default temp, priority (don't care / care / really care), schedule, temporary hold.
 - `sim/house.py` + `tests/` – single-zone thermal simulator and tests.
 - `esphome/` – example config for the ESP32 boards (assumed CN105 component; unverified).
 
@@ -60,6 +60,8 @@ actually did, vs "nothing changes"), predicted-vs-actual charts and the learned 
 - `custom_components/room_climate/optimizer.py` – every few minutes, tries heat/cool and setpoints (two blocks: now and
   later), simulates ~2 h ahead and minimizes Σ priority × (miss outside the comfort band)², plus charges for mode
   switches, setpoint moves and energy. Priorities and their schedules are the weights.
+  A room at priority 0 ("don't care", e.g. an empty bedroom) costs nothing inside `dont_care_floor`..`dont_care_ceiling`
+  (55-80 F), doesn't count toward heating vs cooling or the house error; the card's tiers are 0, 2 and 10.
 - `custom_components/room_climate/datalog.py` – the minute log in `/config/room_climate_data` the model learns from.
 - `custom_components/room_climate/fit.py` – fits the model to logs (pure Python; non-negative ridge regression on
   30-min windows, unit sensor rooms detected from the log) and checks it by predicting held-out data 2 h ahead; a fit

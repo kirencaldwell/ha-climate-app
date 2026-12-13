@@ -875,3 +875,34 @@ def test_dead_zone_shrinks_with_weight():
     assert core.room_costs(r, 66.4, None, MON, s)[0] == 0  # 0.6 under: inside a weight-4 room's 0.75
     assert core.room_costs(r, 66.0, None, MON, s)[0] > 0   # 1.0 under: outside it (the global 1.5 band would say fine)
     assert core.room_costs(r, 66.0, None, MON, dataclasses.replace(s, band_by_weight=False))[0] == 0
+
+
+def test_dont_care_room_costs_nothing_inside_the_wide_limits_and_scores_no_error():
+    s = Settings()  # floor 63, ceiling 72; don't care: 55-80
+    idle = Room("b2", "Bedroom 2", "u", priority=0, default_temp=65)
+    used = Room("lr", "Living room", "u", priority=2, default_temp=65)
+    assert core.room_costs(idle, 74.0, None, MON, s) == (0.0, 0.0)   # 9 F over and past the 72 ceiling: nobody minds
+    assert core.room_costs(idle, 58.0, None, MON, s) == (0.0, 0.0)
+    assert core.room_costs(idle, 82.0, None, MON, s)[1] > 0          # but the house limits still hold
+    assert core.room_costs(idle, 53.0, None, MON, s)[0] > 0
+    assert core.room_costs(used, 74.0, None, MON, s)[1] > 0
+    assert core.allowable_error(0) == float("inf") and core.error_weight(0) == 0.0
+    e = core.house_error([idle, used], {"b2": 74.0, "lr": 66.0}, MON, s)
+    assert [x["id"] for x in e["rooms"]] == ["lr"] and abs(e["weighted_rms_F"] - 1.0) < 1e-9
+    assert core.house_error([idle], {"b2": 74.0}, MON, s) is None
+
+
+def test_dont_care_room_does_not_push_the_house_toward_cooling():
+    s = Settings()
+    idle = Room("b2", "Bedroom 2", "u", priority=0, default_temp=65)
+    cold, hot = core.room_costs(idle, 73.5, 74.0, MON, s)
+    assert hot == 0.0  # weighted 0.5 it would be well over the switch rate
+    assert core.room_costs(dataclasses.replace(idle, priority=0.5), 73.5, 74.0, MON, s)[1] > 3
+
+
+def test_a_unit_whose_rooms_are_all_dont_care_still_diagnoses():
+    s = Settings()
+    u = Unit("u", "climate.u")
+    rooms = [Room("a", "A", "u", priority=0, default_temp=65)]
+    d = core.diagnose(u, rooms, {"a": (70.0, MON)}, None, UnitState(), None, MON, s)
+    assert d["rooms"][0]["weight_pct"] == 0.0 and d["rooms"][0]["pull"] == 0.0

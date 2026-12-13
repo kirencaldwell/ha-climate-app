@@ -14,7 +14,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional
 
-MIN_PRIORITY, MAX_PRIORITY = 0.1, 100.0  # a room's weight: the exchange rate between rooms' errors (was 1..5)
+MIN_PRIORITY, MAX_PRIORITY = 0.0, 100.0  # a room's weight: the exchange rate between rooms' errors (was 1..5)
+# Weight 0 is "don't care": the room's comfort costs nothing and it doesn't count toward the house's heat/cool choice;
+# only the wide dont_care_floor/ceiling still hold (a room nobody is using). The card offers three tiers:
+# don't care (0), care (2) and really care (10); any other weight still works as before.
 FLOOR_NAMES = {1: "Basement", 2: "First floor", 3: "Second floor"}  # shown on the wall screen
 WEIGHT_LADDER = (0.5, 1, 2, 3, 4, 5, 10, 25, 100)  # the steps the wall screen offers for a weight (the card has its own copy of this)
 
@@ -112,6 +115,8 @@ class Settings:
     # House-wide hard limits: a room past these outweighs any priority.
     floor: float = 63.0  # below every schedule's night target, so a target at 65 doesn't sit on the hard limit
     ceiling: float = 72.0
+    dont_care_floor: float = 55.0    # the hard limits for a room at weight 0 ("don't care"): only protect the house
+    dont_care_ceiling: float = 80.0
     hard_weight: float = 20.0
     # Prediction: project each room's recent trend this far ahead.
     horizon_s: int = 2700
@@ -296,16 +301,33 @@ def target_temp(room: Room, now: datetime) -> float:
     return room.hold_temp if _hold_active(room, now) else scheduled_temp(room, now)
 
 
+def dont_care(weight: float) -> bool:
+    """Weight 0: nobody minds this room's temperature (see MIN_PRIORITY)."""
+    return weight <= 0
+
+
+def hard_limits(weight: float, settings: "Settings") -> tuple[float, float]:
+    """(floor, ceiling) the planner treats as hard for a room of this weight: the wide dont_care ones at weight 0."""
+    if dont_care(weight):
+        return settings.dont_care_floor, settings.dont_care_ceiling
+    return settings.floor, settings.ceiling
+
+
 def allowable_error(weight: float, ref: float = 1.0) -> float:
     """The error (F) a room with this weight may have: `ref` at weight 1, falling as 1/sqrt(weight). A weight is an
     exchange rate (1 F of error in a weight-4 room costs as much as 4 F in a weight-1 room), which
-    is the same thing as saying how large an error each room is allowed before it matters as much as 1 F of `ref`."""
-    return ref / math.sqrt(max(weight, 1e-9))
+    is the same thing as saying how large an error each room is allowed before it matters as much as 1 F of `ref`.
+    Infinite at weight 0 (don't care): report it as None, not as a number."""
+    if dont_care(weight):
+        return math.inf
+    return ref / math.sqrt(weight)
 
 
 def room_band(weight: float, settings: "Settings") -> tuple[float, float]:
     """(below, above): how far under / over target a room may be before it costs anything. The global band_below /
     band_above at weight 1; scaled by the room's allowed error otherwise (weight 10 -> about a third)."""
+    if dont_care(weight):
+        return math.inf, math.inf
     k = max(settings.band_min_scale, allowable_error(weight, settings.allowable_ref_f) / settings.allowable_ref_f) \
         if settings.band_by_weight else 1.0
     return settings.band_below * k, settings.band_above * k
@@ -313,7 +335,9 @@ def room_band(weight: float, settings: "Settings") -> tuple[float, float]:
 
 def error_weight(weight: float, ref: float = 1.0) -> float:
     """What the planner multiplies a room's squared miss by: 1 / allowable_error(weight)^2, i.e. the miss measured in
-    units of the room's allowable error. At the default ref of 1 F this is the weight itself."""
+    units of the room's allowable error. At the default ref of 1 F this is the weight itself; 0 at weight 0."""
+    if dont_care(weight):
+        return 0.0
     return 1.0 / allowable_error(weight, ref) ** 2
 
 
@@ -327,6 +351,8 @@ def house_error(rooms: list, temps: dict, now: datetime, settings: "Settings" = 
         if r.unit is None or v is None:
             continue
         w = room_priority(r, now)
+        if dont_care(w):
+            continue  # nobody minds it: not part of the house's error
         e = v - target_temp(r, now)
         num += w * e * e
         den += w
@@ -420,10 +446,12 @@ def room_costs(room: Room, current: float, predicted: Optional[float], now: date
     free = settings.free_delta is not None and outdoor is not None
     free_cool = free and outdoor <= current - settings.free_delta
     free_heat = free and outdoor >= current + settings.free_delta
-    cold = (0.0 if free_heat else w * max(0.0, (t - below) - lo) ** 2) \
-        + settings.hard_weight * max(0.0, settings.floor - lo) ** 2
-    hot = (0.0 if free_cool else settings.warm_weight * w * max(0.0, hi - (t + above)) ** 2) \
-        + settings.hard_weight * max(0.0, hi - settings.ceiling) ** 2
+    floor, ceiling = hard_limits(raw_w, settings)
+    comfort = not dont_care(raw_w)
+    cold = (w * max(0.0, (t - below) - lo) ** 2 if comfort and not free_heat else 0.0) \
+        + settings.hard_weight * max(0.0, floor - lo) ** 2
+    hot = (settings.warm_weight * w * max(0.0, hi - (t + above)) ** 2 if comfort and not free_cool else 0.0) \
+        + settings.hard_weight * max(0.0, hi - ceiling) ** 2
     return cold, hot
 
 
@@ -886,8 +914,8 @@ def diagnose(unit: Unit, rooms: list[Room], readings: dict[str, tuple[float, dat
         w = it.pop("w")
         if it["fresh"]:
             it["delta"] = round(it["temp"] - it["target"], 2)
-            it["weight_pct"] = round(100 * w / den, 1)
-            it["pull"] = round(w * (it["temp"] - it["target"]) / den, 2)  # this room's share of the weighted error
+            it["weight_pct"] = round(100 * w / den, 1) if den else 0.0
+            it["pull"] = round(w * (it["temp"] - it["target"]) / den, 2) if den else 0.0  # this room's share of the weighted error
         else:
             it["delta"], it["weight_pct"], it["pull"] = None, 0.0, 0.0
     items.sort(key=lambda i: (-i["priority"], i["name"]))

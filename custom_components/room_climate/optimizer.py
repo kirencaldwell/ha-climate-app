@@ -60,11 +60,15 @@ class Plan:
 def band_cost(temp: float, target: float, weight: float, settings: core.Settings) -> float:
     """Same cold + hot cost as core.room_costs for a known temperature (no prediction, no free cooling). `weight` is the
     room's weight; the miss is scaled by its allowable error (core.allowable_error), i.e. multiplied by weight / ref^2."""
+    floor, ceiling = core.hard_limits(weight, settings)
+    hard = settings.hard_weight * (max(0.0, floor - temp) ** 2 + max(0.0, temp - ceiling) ** 2)
+    if core.dont_care(weight):
+        return hard  # weight 0: only the wide limits
     below, above = core.room_band(weight, settings)
     weight = core.error_weight(weight, settings.allowable_ref_f)
-    cold = weight * max(0.0, (target - below) - temp) ** 2 + settings.hard_weight * max(0.0, settings.floor - temp) ** 2
-    hot = settings.warm_weight * weight * max(0.0, temp - (target + above)) ** 2 + settings.hard_weight * max(0.0, temp - settings.ceiling) ** 2
-    return cold + hot
+    cold = weight * max(0.0, (target - below) - temp) ** 2
+    hot = settings.warm_weight * weight * max(0.0, temp - (target + above)) ** 2
+    return cold + hot + hard
 
 
 def _pad(seq, n):
