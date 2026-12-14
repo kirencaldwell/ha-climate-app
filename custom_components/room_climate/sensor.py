@@ -129,7 +129,7 @@ class WallScreenSensor(SensorEntity):
             hours = [float(x) for x in str(st.screen_hold_hours).split(",") if x.strip()][:4] or [1, 2, 4, 8]
         except ValueError:
             hours = [1, 2, 4, 8]
-        cfg = {"ladder": list(core.WEIGHT_LADDER), "hours": hours, "tmin": st.screen_temp_min, "tmax": st.screen_temp_max}
+        cfg = {"ladder": list(core.WEIGHT_LADDER), "tiers": list(core.PRIORITY_TIERS), "hours": hours, "tmin": st.screen_temp_min, "tmax": st.screen_temp_max}
         return rooms, cfg
 
     @property

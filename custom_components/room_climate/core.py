@@ -19,7 +19,8 @@ MIN_PRIORITY, MAX_PRIORITY = 0.0, 100.0  # a room's weight: the exchange rate be
 # only the wide dont_care_floor/ceiling still hold (a room nobody is using). The card offers three tiers:
 # don't care (0), care (2) and really care (10); any other weight still works as before.
 FLOOR_NAMES = {1: "Basement", 2: "First floor", 3: "Second floor"}  # shown on the wall screen
-WEIGHT_LADDER = (0.5, 1, 2, 3, 4, 5, 10, 25, 100)  # the steps the wall screen offers for a weight (the card has its own copy of this)
+WEIGHT_LADDER = (0, 2, 10)  # the priority tiers the wall screen offers (the card has its own copy of this, LADDER)
+PRIORITY_TIERS = ("Don't care", "Care", "Really care")  # their names, in the same order
 
 
 @dataclass

@@ -22,7 +22,8 @@ struct State {
   std::vector<Shape> shapes;
   std::string house;
   std::vector<std::pair<int, std::string>> floor_names;
-  std::vector<float> ladder{0.5f, 1.f, 2.f, 3.f, 4.f, 5.f, 10.f, 25.f, 100.f};
+  std::vector<float> ladder{0.f, 2.f, 10.f};  // the priority tiers (core.WEIGHT_LADDER)
+  std::vector<std::string> tiers{"Don't care", "Care", "Really care"};  // their names (core.PRIORITY_TIERS)
   std::vector<float> hours{1.f, 2.f, 4.f, 8.f};
   int tmin = 55, tmax = 85;
   float ref = 1.0f;
@@ -73,9 +74,13 @@ inline void parse_shapes(const std::string &text) {
 
 inline void parse_config(const std::string &text) {
   esphome::json::parse_json(text, [](JsonObject root) -> bool {
+    // The tiers come as steps plus names; a ladder without names is the old 9-step one (Room Climate before the tiers):
+    // keep the built-in Don't care / Care / Really care then.
     std::vector<float> l;
     for (JsonVariant v : root["ladder"].as<JsonArray>()) l.push_back(v.as<float>());
-    if (!l.empty()) S.ladder = l;
+    std::vector<std::string> t;
+    for (JsonVariant v : root["tiers"].as<JsonArray>()) t.push_back(v.as<std::string>());
+    if (!l.empty() && t.size() == l.size()) { S.ladder = l; S.tiers = t; }
     std::vector<float> h;
     for (JsonVariant v : root["hours"].as<JsonArray>()) h.push_back(v.as<float>());
     while (h.size() < 4 && !h.empty()) h.push_back(h.back());
@@ -98,18 +103,27 @@ inline float cur_hold(int i) { auto r = room(i); return r ? r->hold : NAN; }
 
 inline int n_rungs() { return (int) S.ladder.size(); }
 inline float rung(int k) { return S.ladder[k < 0 ? 0 : (k >= n_rungs() ? n_rungs() - 1 : k)]; }
+// The tier a weight belongs to: 0 is "don't care" (when the ladder has a 0), otherwise the nearest positive step on a log
+// scale (with 0, 2, 10: anything below ~4.5 is "care", as on the card). An unknown weight shows as the middle tier.
 inline int nearest_rung(float w) {
-  int idx = 0;
-  if (std::isnan(w) || w <= 0) return n_rungs() > 1 ? 1 : 0;
+  int idx = -1;
+  if (std::isnan(w)) return n_rungs() / 2;
+  if (w <= 0) {
+    for (int k = 0; k < n_rungs(); k++) if (S.ladder[k] <= 0) return k;
+  }
   float best = 1e9f;
   for (int k = 0; k < n_rungs(); k++) {
-    float d = fabsf(logf(S.ladder[k] / w));
+    if (S.ladder[k] <= 0) continue;
+    float d = fabsf(logf(S.ladder[k] / fmaxf(w, 1e-3f)));
     if (d < best) { best = d; idx = k; }
   }
-  return idx;
+  return idx < 0 ? 0 : idx;
+}
+inline std::string tier_name(int k) {
+  if (k >= 0 && k < (int) S.tiers.size()) return S.tiers[k];
+  char b[16]; snprintf(b, sizeof(b), "%g", rung(k)); return std::string(b);
 }
 inline float hours(int k) { return S.hours[k < 0 ? 0 : (k > 3 ? 3 : k)]; }
-inline float allowable(float w) { return S.ref / sqrtf(w); }
 
 // ---- mini floor plan (display only): the selected room's floor, scaled into a small box, with the selected room marked ----
 constexpr int MAP_X = 172, MAP_Y = 86, MAP_W = 136, MAP_H = 112;
