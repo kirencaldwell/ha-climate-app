@@ -189,6 +189,19 @@ inline View view(int cur) {
   if (m == "heat") idle += " (heat)"; else if (m == "cool") idle += " (cool)"; else if (m == "heat_cool" || m == "auto") idle += " (auto)";
   return {"\U000F03E6", idle.c_str(), 4};
 }
+// The alarm panel's state in words, for the security pages.
+inline std::string alarm_text(const std::string &s) {
+  if (s == "disarmed") return "Disarmed";
+  if (s == "arming") return "Arming...";
+  if (s == "armed_away") return "Armed away";
+  if (s == "armed_home") return "Armed home";
+  if (s == "armed_night") return "Armed night";
+  if (s == "armed_vacation") return "Armed vacation";
+  if (s == "pending") return "Enter code to disarm";
+  if (s == "triggered") return "ALARM";
+  if (s == "unavailable" || s == "unknown") return "Security unavailable";
+  return s;
+}
 inline std::string floor_name(int f) {
   for (auto &p : S.floor_names) if (p.first == f) return p.second;
   return f > 0 ? "Floor " + std::to_string(f) : std::string("");

@@ -1017,4 +1017,312 @@ lvgl:
             bg_opa: 70%
             border_width: 0
 """
+
+# ---- security keypad (Alarmo) ----------------------------------------------------------------------------------------
+# A lock button under the room temperature opens the security screen: the arming page while the system is disarmed,
+# the code entry page otherwise. The screen jumps to the code entry page on its own when the system is armed away (and
+# during the entry delay or an alarm, when someone needs to type the code). Codes go to Alarmo as the disarm action's
+# code; Alarmo checks them.
+ALARM = "alarm_control_panel.alarmo"
+ARMED_LOCK = 'id(alarm_state) != "disarmed" && id(alarm_state) != "unavailable" && id(alarm_state) != "unknown"'
+JUMP = 'id(alarm_state) == "armed_away" || id(alarm_state) == "pending" || id(alarm_state) == "triggered"'
+
+SEC_TEXT_SENSOR = f"""  - platform: homeassistant
+    id: ha_alarm
+    entity_id: {ALARM}
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            id(alarm_state) = x;
+        - script.execute: alarm_changed
+"""
+
+SEC_GLOBALS = """  - id: alarm_state     # the Alarmo panel's state (disarmed, arming, armed_away, armed_home, armed_night, pending, triggered)
+    type: std::string
+    initial_value: '"unknown"'
+  - id: code_buf        # the digits typed on the keypad
+    type: std::string
+    initial_value: '""'
+  - id: code_msg        # a line under the code ("Checking...", "Code not accepted")
+    type: std::string
+    initial_value: '""'
+  - id: sec_shown       # 0 the thermostat, 1 the arming page, 2 the code entry page
+    type: int
+    initial_value: "0"
+"""
+
+
+def arm_call(service):
+    return f"""                - homeassistant.action:
+                    action: alarm_control_panel.{service}
+                    data:
+                      entity_id: {ALARM}"""
+
+
+SEC_SCRIPTS = f"""
+  - id: show_security
+    mode: restart
+    then:
+      - lambda: |-
+          id(code_buf) = "";
+          id(code_msg) = "";
+      - if:
+          condition:
+            lambda: 'return id(alarm_state) == "disarmed";'
+          then:
+            - lambda: 'id(sec_shown) = 1;'
+            - lvgl.page.show: sec_arm_page
+          else:
+            - lambda: 'id(sec_shown) = 2;'
+            - lvgl.page.show: sec_code_page
+      - script.execute: sec_refresh
+
+  - id: show_thermostat
+    mode: restart
+    then:
+      - lambda: |-
+          id(sec_shown) = 0;
+          id(code_buf) = "";
+          id(code_msg) = "";
+      - lvgl.page.show: main_page
+      - script.execute: ui_refresh
+
+  - id: alarm_changed
+    mode: queued
+    then:
+      - lvgl.label.update:
+          id: lock_icon
+          text: !lambda |-
+            return std::string({ARMED_LOCK} ? "\\U000F033E" : "\\U000F0FC6");
+      - if:
+          condition:
+            lambda: 'return {ARMED_LOCK};'
+          then:
+            - lvgl.widget.update: {{id: btn_lock, bg_color: 0x8a3a3a}}
+          else:
+            - lvgl.widget.update: {{id: btn_lock, bg_color: 0x2f6b4f}}
+      - if:
+          condition:
+            lambda: 'return ({JUMP}) && id(sec_shown) != 2;'
+          then:                                  # armed away (or someone needs the code): straight to the keypad, screen bright
+            - light.turn_on:
+                id: display_backlight
+                brightness: 100%
+            - lambda: |-
+                id(sec_shown) = 2;
+                id(code_buf) = "";
+                id(code_msg) = "";
+            - lvgl.page.show: sec_code_page
+      - if:
+          condition:
+            lambda: 'return id(alarm_state) == "disarmed" && id(sec_shown) == 2;'
+          then:
+            - script.execute: show_thermostat
+      - if:
+          condition:
+            lambda: 'return id(alarm_state) != "disarmed" && id(sec_shown) == 1;'
+          then:                                  # just armed from the arming page: the keypad, to cancel during the exit delay
+            - lambda: 'id(sec_shown) = 2;'
+            - lvgl.page.show: sec_code_page
+      - script.execute: sec_refresh
+
+  - id: sec_refresh
+    mode: restart
+    then:
+      - lvgl.label.update:
+          id: sec_status_arm
+          text: !lambda 'return ws::alarm_text(id(alarm_state));'
+      - lvgl.label.update:
+          id: sec_status_code
+          text: !lambda 'return ws::alarm_text(id(alarm_state));'
+      - lvgl.label.update:
+          id: code_label
+          text: !lambda |-
+            if (id(code_buf).empty()) return std::string("Enter code");
+            return std::string(id(code_buf).size(), '*');
+      - lvgl.label.update:
+          id: code_msg_label
+          text: !lambda 'return id(code_msg);'
+
+  - id: submit_code
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: 'return !id(code_buf).empty();'
+          then:
+            - homeassistant.action:
+                action: alarm_control_panel.alarm_disarm
+                data:
+                  entity_id: {ALARM}
+                  code: !lambda 'return id(code_buf);'
+            - lambda: |-
+                id(code_buf) = "";
+                id(code_msg) = "Checking...";
+            - script.execute: sec_refresh
+            - delay: 4s
+            - if:
+                condition:
+                  lambda: 'return id(sec_shown) == 2 && id(alarm_state) != "disarmed";'
+                then:
+                  - lambda: 'id(code_msg) = "Code not accepted";'
+                  - script.execute: sec_refresh
+"""
+
+
+def big_btn(idn, x, y, w, h, color, label, font, action, icon=None):
+    inner = f"""              - label:
+                  text: "{label}"
+                  align: CENTER
+                  text_font: {font}
+                  text_color: 0xFFFFFF"""
+    if icon:
+        inner = f"""              - label:
+                  text: "{icon}"
+                  align: LEFT_MID
+                  x: 18
+                  text_font: mdi_48
+                  text_color: 0xFFFFFF
+              - label:
+                  text: "{label}"
+                  align: LEFT_MID
+                  x: 84
+                  text_font: {font}
+                  text_color: 0xFFFFFF"""
+    return f"""        - button:
+            id: {idn}
+            x: {x}
+            y: {y}
+            width: {w}
+            height: {h}
+            radius: 16
+            bg_color: {color}
+            on_click:
+              then:
+{action}
+            widgets:
+{inner}
+"""
+
+
+def back_btn(idn):
+    return big_btn(idn, 8, 8, 110, 50, "0x35547f", "< Back", "montserrat_20",
+                   "                - script.execute: show_thermostat")
+
+
+def status_label(idn):
+    return f"""        - label:
+            id: {idn}
+            text: ""
+            x: 120
+            y: 18
+            width: 352
+            text_align: CENTER
+            text_font: montserrat_28
+            text_color: 0xFFFFFF
+"""
+
+
+ARM_PAGE = ("""    - id: sec_arm_page
+      bg_color: 0x1c2634
+      widgets:
+""" + back_btn("btn_back_arm") + status_label("sec_status_arm")
+    + big_btn("btn_arm_away", 40, 90, 400, 100, "0x8a3a3a", "Arm away", "montserrat_36", arm_call("alarm_arm_away"), "\\U000F0583")
+    + big_btn("btn_arm_home", 40, 210, 400, 100, "0x8a5a2a", "Arm home", "montserrat_36", arm_call("alarm_arm_home"), "\\U000F02DC")
+    + big_btn("btn_arm_night", 40, 330, 400, 100, "0x4a3f7a", "Arm night", "montserrat_36", arm_call("alarm_arm_night"), "\\U000F0594"))
+
+
+def key(k, x, y):
+    if k == "C":
+        act = """                - lambda: |-
+                    if (!id(code_buf).empty()) id(code_buf).pop_back();
+                    id(code_msg) = "";
+                - script.execute: sec_refresh"""
+        return big_btn("key_bs", x, y, 120, 74, "0x35547f", "\\U000F0B5C", "mdi_48", act)
+    if k == "OK":
+        return big_btn("key_ok", x, y, 120, 74, "0x2f6b4f", "OK", "montserrat_28", "                - script.execute: submit_code")
+    act = f"""                - lambda: |-
+                    if (id(code_buf).size() < 10) id(code_buf) += "{k}";
+                    id(code_msg) = "";
+                - script.execute: sec_refresh"""
+    return big_btn(f"key_{k}", x, y, 120, 74, "0x2d3a4e", k, "montserrat_36", act)
+
+
+KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "C", "0", "OK"]
+CODE_PAGE = ("""    - id: sec_code_page
+      bg_color: 0x1c2634
+      widgets:
+""" + back_btn("btn_back_code") + status_label("sec_status_code") + """        - label:
+            id: code_label
+            text: "Enter code"
+            x: 40
+            y: 66
+            width: 400
+            text_align: CENTER
+            text_font: montserrat_36
+            text_color: 0xe6edf7
+        - label:
+            id: code_msg_label
+            text: ""
+            x: 40
+            y: 106
+            width: 400
+            text_align: CENTER
+            text_font: montserrat_16
+            text_color: 0xffd166
+""" + "".join(key(k, 48 + 132 * (i % 3), 132 + 86 * (i // 3)) for i, k in enumerate(KEYS)))
+
+LOCK_BTN = """        - button:
+            id: btn_lock
+            x: 170
+            y: 300
+            width: 140
+            height: 88
+            radius: 18
+            bg_color: 0x2f6b4f
+            on_click:
+              then:
+                - script.execute: show_security
+            widgets:
+              - label:
+                  id: lock_icon
+                  text: "\\U000F0FC6"
+                  align: CENTER
+                  text_font: mdi_48
+                  text_color: 0xFFFFFF
+"""
+
+MDI_48 = """  - file: "https://github.com/Templarian/MaterialDesign-Webfont/raw/v7.4.47/fonts/materialdesignicons-webfont.ttf"
+    id: mdi_48
+    size: 48
+    bpp: 4
+    glyphs: ["\\U000F033E", "\\U000F0FC6", "\\U000F0583", "\\U000F02DC", "\\U000F0594", "\\U000F0B5C"]   # lock, lock open, walk (away), home, night, backspace
+"""
+
+
+def add(text, marker, addition, before=False):
+    assert text.count(marker) == 1, marker[:60]
+    return text.replace(marker, addition + marker if before else marker + addition)
+
+
+YAML = add(YAML, "text_sensor:\n", SEC_TEXT_SENSOR)
+YAML = add(YAML, "globals:\n", SEC_GLOBALS)
+YAML = add(YAML, "\nscript:\n", SEC_SCRIPTS)
+YAML = add(YAML, "\nfont:\n", MDI_48)
+YAML = add(YAML, "        - label:\n            id: hold_label\n", LOCK_BTN, before=True)
+YAML = YAML.rstrip("\n") + "\n" + ARM_PAGE + CODE_PAGE
+YAML = YAML.replace("""      - light.turn_on:
+          id: display_backlight
+          brightness: 45%
+  pages:""", """      - light.turn_on:
+          id: display_backlight
+          brightness: 45%
+      - if:                                      # left on the arming page: back to the thermostat
+          condition:
+            lambda: 'return id(sec_shown) == 1;'
+          then:
+            - script.execute: show_thermostat
+  pages:""")
+
 print(YAML)

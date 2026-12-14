@@ -167,12 +167,29 @@ display:
 
 font:
   - file: "https://github.com/Templarian/MaterialDesign-Webfont/raw/v7.4.47/fonts/materialdesignicons-webfont.ttf"
+    id: mdi_48
+    size: 48
+    bpp: 4
+    glyphs: ["\U000F033E", "\U000F0FC6", "\U000F0583", "\U000F02DC", "\U000F0594", "\U000F0B5C"]   # lock, lock open, walk (away), home, night, backspace
+  - file: "https://github.com/Templarian/MaterialDesign-Webfont/raw/v7.4.47/fonts/materialdesignicons-webfont.ttf"
     id: mdi_36
     size: 36
     bpp: 4
     glyphs: ["󰣉", "󰓎", "󰈸", "󰜗", "󰖎", "󰈐", "󰐥", "󰏦", "󰗖"]   # target, priority (star), then fire / snowflake / water / fan / power / pause / alert for the unit state
 
 globals:
+  - id: alarm_state     # the Alarmo panel's state (disarmed, arming, armed_away, armed_home, armed_night, pending, triggered)
+    type: std::string
+    initial_value: '"unknown"'
+  - id: code_buf        # the digits typed on the keypad
+    type: std::string
+    initial_value: '""'
+  - id: code_msg        # a line under the code ("Checking...", "Code not accepted")
+    type: std::string
+    initial_value: '""'
+  - id: sec_shown       # 0 the thermostat, 1 the arming page, 2 the code entry page
+    type: int
+    initial_value: "0"
   - id: cur_room
     type: int
     initial_value: "0"
@@ -187,6 +204,15 @@ globals:
     initial_value: "2"
 
 text_sensor:
+  - platform: homeassistant
+    id: ha_alarm
+    entity_id: alarm_control_panel.alarmo
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            id(alarm_state) = x;
+        - script.execute: alarm_changed
   - platform: homeassistant
     id: ha_rooms
     entity_id: sensor.room_climate_wall_screen
@@ -221,6 +247,114 @@ text_sensor:
 
 
 script:
+
+  - id: show_security
+    mode: restart
+    then:
+      - lambda: |-
+          id(code_buf) = "";
+          id(code_msg) = "";
+      - if:
+          condition:
+            lambda: 'return id(alarm_state) == "disarmed";'
+          then:
+            - lambda: 'id(sec_shown) = 1;'
+            - lvgl.page.show: sec_arm_page
+          else:
+            - lambda: 'id(sec_shown) = 2;'
+            - lvgl.page.show: sec_code_page
+      - script.execute: sec_refresh
+
+  - id: show_thermostat
+    mode: restart
+    then:
+      - lambda: |-
+          id(sec_shown) = 0;
+          id(code_buf) = "";
+          id(code_msg) = "";
+      - lvgl.page.show: main_page
+      - script.execute: ui_refresh
+
+  - id: alarm_changed
+    mode: queued
+    then:
+      - lvgl.label.update:
+          id: lock_icon
+          text: !lambda |-
+            return std::string(id(alarm_state) != "disarmed" && id(alarm_state) != "unavailable" && id(alarm_state) != "unknown" ? "\U000F033E" : "\U000F0FC6");
+      - if:
+          condition:
+            lambda: 'return id(alarm_state) != "disarmed" && id(alarm_state) != "unavailable" && id(alarm_state) != "unknown";'
+          then:
+            - lvgl.widget.update: {id: btn_lock, bg_color: 0x8a3a3a}
+          else:
+            - lvgl.widget.update: {id: btn_lock, bg_color: 0x2f6b4f}
+      - if:
+          condition:
+            lambda: 'return (id(alarm_state) == "armed_away" || id(alarm_state) == "pending" || id(alarm_state) == "triggered") && id(sec_shown) != 2;'
+          then:                                  # armed away (or someone needs the code): straight to the keypad, screen bright
+            - light.turn_on:
+                id: display_backlight
+                brightness: 100%
+            - lambda: |-
+                id(sec_shown) = 2;
+                id(code_buf) = "";
+                id(code_msg) = "";
+            - lvgl.page.show: sec_code_page
+      - if:
+          condition:
+            lambda: 'return id(alarm_state) == "disarmed" && id(sec_shown) == 2;'
+          then:
+            - script.execute: show_thermostat
+      - if:
+          condition:
+            lambda: 'return id(alarm_state) != "disarmed" && id(sec_shown) == 1;'
+          then:                                  # just armed from the arming page: the keypad, to cancel during the exit delay
+            - lambda: 'id(sec_shown) = 2;'
+            - lvgl.page.show: sec_code_page
+      - script.execute: sec_refresh
+
+  - id: sec_refresh
+    mode: restart
+    then:
+      - lvgl.label.update:
+          id: sec_status_arm
+          text: !lambda 'return ws::alarm_text(id(alarm_state));'
+      - lvgl.label.update:
+          id: sec_status_code
+          text: !lambda 'return ws::alarm_text(id(alarm_state));'
+      - lvgl.label.update:
+          id: code_label
+          text: !lambda |-
+            if (id(code_buf).empty()) return std::string("Enter code");
+            return std::string(id(code_buf).size(), '*');
+      - lvgl.label.update:
+          id: code_msg_label
+          text: !lambda 'return id(code_msg);'
+
+  - id: submit_code
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: 'return !id(code_buf).empty();'
+          then:
+            - homeassistant.action:
+                action: alarm_control_panel.alarm_disarm
+                data:
+                  entity_id: alarm_control_panel.alarmo
+                  code: !lambda 'return id(code_buf);'
+            - lambda: |-
+                id(code_buf) = "";
+                id(code_msg) = "Checking...";
+            - script.execute: sec_refresh
+            - delay: 4s
+            - if:
+                condition:
+                  lambda: 'return id(sec_shown) == 2 && id(alarm_state) != "disarmed";'
+                then:
+                  - lambda: 'id(code_msg) = "Code not accepted";'
+                  - script.execute: sec_refresh
   - id: ui_refresh
     mode: restart
     then:
@@ -602,6 +736,11 @@ lvgl:
       - light.turn_on:
           id: display_backlight
           brightness: 45%
+      - if:                                      # left on the arming page: back to the thermostat
+          condition:
+            lambda: 'return id(sec_shown) == 1;'
+          then:
+            - script.execute: show_thermostat
   pages:
     - id: main_page
       bg_color: 0x1c2634
@@ -965,6 +1104,24 @@ lvgl:
             width: 106
             text_font: montserrat_18
             text_color: 0x8d99ad
+        - button:
+            id: btn_lock
+            x: 170
+            y: 300
+            width: 140
+            height: 88
+            radius: 18
+            bg_color: 0x2f6b4f
+            on_click:
+              then:
+                - script.execute: show_security
+            widgets:
+              - label:
+                  id: lock_icon
+                  text: "\U000F0FC6"
+                  align: CENTER
+                  text_font: mdi_48
+                  text_color: 0xFFFFFF
         - label:
             id: hold_label
             text: ""
@@ -1092,4 +1249,398 @@ lvgl:
             bg_color: 0x1c2634
             bg_opa: 70%
             border_width: 0
+    - id: sec_arm_page
+      bg_color: 0x1c2634
+      widgets:
+        - button:
+            id: btn_back_arm
+            x: 8
+            y: 8
+            width: 110
+            height: 50
+            radius: 16
+            bg_color: 0x35547f
+            on_click:
+              then:
+                - script.execute: show_thermostat
+            widgets:
+              - label:
+                  text: "< Back"
+                  align: CENTER
+                  text_font: montserrat_20
+                  text_color: 0xFFFFFF
+        - label:
+            id: sec_status_arm
+            text: ""
+            x: 120
+            y: 18
+            width: 352
+            text_align: CENTER
+            text_font: montserrat_28
+            text_color: 0xFFFFFF
+        - button:
+            id: btn_arm_away
+            x: 40
+            y: 90
+            width: 400
+            height: 100
+            radius: 16
+            bg_color: 0x8a3a3a
+            on_click:
+              then:
+                - homeassistant.action:
+                    action: alarm_control_panel.alarm_arm_away
+                    data:
+                      entity_id: alarm_control_panel.alarmo
+            widgets:
+              - label:
+                  text: "\U000F0583"
+                  align: LEFT_MID
+                  x: 18
+                  text_font: mdi_48
+                  text_color: 0xFFFFFF
+              - label:
+                  text: "Arm away"
+                  align: LEFT_MID
+                  x: 84
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+        - button:
+            id: btn_arm_home
+            x: 40
+            y: 210
+            width: 400
+            height: 100
+            radius: 16
+            bg_color: 0x8a5a2a
+            on_click:
+              then:
+                - homeassistant.action:
+                    action: alarm_control_panel.alarm_arm_home
+                    data:
+                      entity_id: alarm_control_panel.alarmo
+            widgets:
+              - label:
+                  text: "\U000F02DC"
+                  align: LEFT_MID
+                  x: 18
+                  text_font: mdi_48
+                  text_color: 0xFFFFFF
+              - label:
+                  text: "Arm home"
+                  align: LEFT_MID
+                  x: 84
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+        - button:
+            id: btn_arm_night
+            x: 40
+            y: 330
+            width: 400
+            height: 100
+            radius: 16
+            bg_color: 0x4a3f7a
+            on_click:
+              then:
+                - homeassistant.action:
+                    action: alarm_control_panel.alarm_arm_night
+                    data:
+                      entity_id: alarm_control_panel.alarmo
+            widgets:
+              - label:
+                  text: "\U000F0594"
+                  align: LEFT_MID
+                  x: 18
+                  text_font: mdi_48
+                  text_color: 0xFFFFFF
+              - label:
+                  text: "Arm night"
+                  align: LEFT_MID
+                  x: 84
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+    - id: sec_code_page
+      bg_color: 0x1c2634
+      widgets:
+        - button:
+            id: btn_back_code
+            x: 8
+            y: 8
+            width: 110
+            height: 50
+            radius: 16
+            bg_color: 0x35547f
+            on_click:
+              then:
+                - script.execute: show_thermostat
+            widgets:
+              - label:
+                  text: "< Back"
+                  align: CENTER
+                  text_font: montserrat_20
+                  text_color: 0xFFFFFF
+        - label:
+            id: sec_status_code
+            text: ""
+            x: 120
+            y: 18
+            width: 352
+            text_align: CENTER
+            text_font: montserrat_28
+            text_color: 0xFFFFFF
+        - label:
+            id: code_label
+            text: "Enter code"
+            x: 40
+            y: 66
+            width: 400
+            text_align: CENTER
+            text_font: montserrat_36
+            text_color: 0xe6edf7
+        - label:
+            id: code_msg_label
+            text: ""
+            x: 40
+            y: 106
+            width: 400
+            text_align: CENTER
+            text_font: montserrat_16
+            text_color: 0xffd166
+        - button:
+            id: key_1
+            x: 48
+            y: 132
+            width: 120
+            height: 74
+            radius: 16
+            bg_color: 0x2d3a4e
+            on_click:
+              then:
+                - lambda: |-
+                    if (id(code_buf).size() < 10) id(code_buf) += "1";
+                    id(code_msg) = "";
+                - script.execute: sec_refresh
+            widgets:
+              - label:
+                  text: "1"
+                  align: CENTER
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+        - button:
+            id: key_2
+            x: 180
+            y: 132
+            width: 120
+            height: 74
+            radius: 16
+            bg_color: 0x2d3a4e
+            on_click:
+              then:
+                - lambda: |-
+                    if (id(code_buf).size() < 10) id(code_buf) += "2";
+                    id(code_msg) = "";
+                - script.execute: sec_refresh
+            widgets:
+              - label:
+                  text: "2"
+                  align: CENTER
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+        - button:
+            id: key_3
+            x: 312
+            y: 132
+            width: 120
+            height: 74
+            radius: 16
+            bg_color: 0x2d3a4e
+            on_click:
+              then:
+                - lambda: |-
+                    if (id(code_buf).size() < 10) id(code_buf) += "3";
+                    id(code_msg) = "";
+                - script.execute: sec_refresh
+            widgets:
+              - label:
+                  text: "3"
+                  align: CENTER
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+        - button:
+            id: key_4
+            x: 48
+            y: 218
+            width: 120
+            height: 74
+            radius: 16
+            bg_color: 0x2d3a4e
+            on_click:
+              then:
+                - lambda: |-
+                    if (id(code_buf).size() < 10) id(code_buf) += "4";
+                    id(code_msg) = "";
+                - script.execute: sec_refresh
+            widgets:
+              - label:
+                  text: "4"
+                  align: CENTER
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+        - button:
+            id: key_5
+            x: 180
+            y: 218
+            width: 120
+            height: 74
+            radius: 16
+            bg_color: 0x2d3a4e
+            on_click:
+              then:
+                - lambda: |-
+                    if (id(code_buf).size() < 10) id(code_buf) += "5";
+                    id(code_msg) = "";
+                - script.execute: sec_refresh
+            widgets:
+              - label:
+                  text: "5"
+                  align: CENTER
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+        - button:
+            id: key_6
+            x: 312
+            y: 218
+            width: 120
+            height: 74
+            radius: 16
+            bg_color: 0x2d3a4e
+            on_click:
+              then:
+                - lambda: |-
+                    if (id(code_buf).size() < 10) id(code_buf) += "6";
+                    id(code_msg) = "";
+                - script.execute: sec_refresh
+            widgets:
+              - label:
+                  text: "6"
+                  align: CENTER
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+        - button:
+            id: key_7
+            x: 48
+            y: 304
+            width: 120
+            height: 74
+            radius: 16
+            bg_color: 0x2d3a4e
+            on_click:
+              then:
+                - lambda: |-
+                    if (id(code_buf).size() < 10) id(code_buf) += "7";
+                    id(code_msg) = "";
+                - script.execute: sec_refresh
+            widgets:
+              - label:
+                  text: "7"
+                  align: CENTER
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+        - button:
+            id: key_8
+            x: 180
+            y: 304
+            width: 120
+            height: 74
+            radius: 16
+            bg_color: 0x2d3a4e
+            on_click:
+              then:
+                - lambda: |-
+                    if (id(code_buf).size() < 10) id(code_buf) += "8";
+                    id(code_msg) = "";
+                - script.execute: sec_refresh
+            widgets:
+              - label:
+                  text: "8"
+                  align: CENTER
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+        - button:
+            id: key_9
+            x: 312
+            y: 304
+            width: 120
+            height: 74
+            radius: 16
+            bg_color: 0x2d3a4e
+            on_click:
+              then:
+                - lambda: |-
+                    if (id(code_buf).size() < 10) id(code_buf) += "9";
+                    id(code_msg) = "";
+                - script.execute: sec_refresh
+            widgets:
+              - label:
+                  text: "9"
+                  align: CENTER
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+        - button:
+            id: key_bs
+            x: 48
+            y: 390
+            width: 120
+            height: 74
+            radius: 16
+            bg_color: 0x35547f
+            on_click:
+              then:
+                - lambda: |-
+                    if (!id(code_buf).empty()) id(code_buf).pop_back();
+                    id(code_msg) = "";
+                - script.execute: sec_refresh
+            widgets:
+              - label:
+                  text: "\U000F0B5C"
+                  align: CENTER
+                  text_font: mdi_48
+                  text_color: 0xFFFFFF
+        - button:
+            id: key_0
+            x: 180
+            y: 390
+            width: 120
+            height: 74
+            radius: 16
+            bg_color: 0x2d3a4e
+            on_click:
+              then:
+                - lambda: |-
+                    if (id(code_buf).size() < 10) id(code_buf) += "0";
+                    id(code_msg) = "";
+                - script.execute: sec_refresh
+            widgets:
+              - label:
+                  text: "0"
+                  align: CENTER
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+        - button:
+            id: key_ok
+            x: 312
+            y: 390
+            width: 120
+            height: 74
+            radius: 16
+            bg_color: 0x2f6b4f
+            on_click:
+              then:
+                - script.execute: submit_code
+            widgets:
+              - label:
+                  text: "OK"
+                  align: CENTER
+                  text_font: montserrat_28
+                  text_color: 0xFFFFFF
 
