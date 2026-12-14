@@ -7,7 +7,9 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.util import dt as dt_util
 
+import bisect
 import json
+from datetime import datetime, timedelta
 
 from . import DOMAIN, SIGNAL_STATE, _room_from_dict
 from . import core
@@ -95,9 +97,13 @@ class WallScreenSensor(SensorEntity):
     Both attributes are JSON strings, which is what ESPHome's Home Assistant text sensors can read."""
     _attr_should_poll = False
     _attr_icon = "mdi:monitor-dashboard"
+    # Rewritten every minute and only for the screen: keep them out of the history database.
+    _unrecorded_attributes = frozenset({"rooms_json", "config_json", "shapes_json", "chart_json"})
+    CHART_PAST_H, CHART_AHEAD_H, CHART_STEP_MIN, CHART_EVERY_S = 6, 2, 10, 300
 
     def __init__(self, mgr):
         self._mgr = mgr
+        self._chart, self._chart_at = None, None
         self._attr_unique_id = f"{DOMAIN}_wall_screen"
         self.entity_id = f"sensor.{DOMAIN}_wall_screen"
         self._attr_name = "Wall screen data"
@@ -142,7 +148,73 @@ class WallScreenSensor(SensorEntity):
         shapes = [{"id": rd["id"], "f": int(rd.get("floor", 1)), "x": s["x"], "y": s["y"], "w": s["w"], "h": s["h"]}
                   for rd in self._mgr.data["rooms"] if (s := rd.get("shape")) and all(k in s for k in ("x", "y", "w", "h"))]
         return {"rooms_json": json.dumps({"house": (getattr(self._mgr, "house_info", None) or {}).get("mode") or self._mgr.house.mode or "off", "rooms": rooms}, separators=(",", ":")), "config_json": json.dumps(cfg, separators=(",", ":")),
+                "chart_json": self._chart_json(),
                 "shapes_json": json.dumps({"shapes": shapes, "names": {str(k): v for k, v in core.FLOOR_NAMES.items()}}, separators=(",", ":"))}
+
+    def _chart_json(self) -> str:
+        """Each room's measured temperature, target and the model's prediction on one 10-minute grid from 6 h ago to 2 h
+        ahead, for the screen's chart. Values in tenths of a degree F, 0 where there is none. Past predictions are what
+        the model said an hour before; future ones are the current plan's. Rebuilt every 5 minutes."""
+        now = dt_util.now()
+        if self._chart is not None and self._chart_at is not None and (now - self._chart_at).total_seconds() < self.CHART_EVERY_S:
+            return self._chart
+        mgr = self._mgr
+        step = timedelta(minutes=self.CHART_STEP_MIN)
+        n_past = self.CHART_PAST_H * 60 // self.CHART_STEP_MIN
+        n = n_past + self.CHART_AHEAD_H * 60 // self.CHART_STEP_MIN + 1
+        grid = [now - step * (n_past - k) for k in range(n)]
+        half = step / 2
+        samples = [(datetime.fromisoformat(x["t"]), x["r"]) for x in mgr.hist5 if x["t"] >= (grid[0] - half).isoformat()]
+        st = [t for t, _ in samples]
+        preds = {}
+        for t, rid, h, v in mgr.shadow.points:
+            if h == 60 and t >= grid[0] - half:
+                preds.setdefault(rid, []).append((t, v))
+        jp, jp_at = getattr(mgr.shadow, "jplan", None), getattr(mgr.shadow, "jplan_at", None)
+
+        def near(ts, vals, t):
+            i = bisect.bisect_left(ts, t)
+            best = None
+            for j in (i - 1, i):
+                if 0 <= j < len(ts) and abs(ts[j] - t) <= half and (best is None or abs(ts[j] - t) < abs(ts[best] - t)):
+                    best = j
+            return None if best is None else vals[best]
+
+        def tenths(v):
+            return 0 if v is None else int(round(float(v) * 10))
+
+        out = {}
+        for rd in mgr.data["rooms"]:
+            if not rd.get("unit"):
+                continue
+            rid, r = rd["id"], _room_from_dict(rd)
+            m, g, p = [], [], []
+            pts = sorted(preds.get(rid, []))
+            pt, pv = [t for t, _ in pts], [v for _, v in pts]
+            recs = [x.get(rid) for _, x in samples]
+            traj = (jp.predicted.get(rid) if jp is not None else None) or []
+            pstep = timedelta(minutes=getattr(jp, "step_min", 5) or 5)
+            for k, t in enumerate(grid):
+                if k <= n_past:
+                    rec = near(st, recs, t)
+                    m.append(tenths(rec[0] if rec else None))
+                    g.append(tenths(rec[1] if rec and rec[1] is not None else core.target_temp(r, t)))
+                    p.append(tenths(near(pt, pv, t)))
+                else:
+                    m.append(0)
+                    g.append(tenths(core.target_temp(r, t)))
+                    v = None
+                    if traj and jp_at is not None:
+                        x = (t - jp_at) / pstep - 1  # traj[i] is the prediction for jp_at + (i + 1) steps
+                        if 0 <= x <= len(traj) - 1:
+                            i = int(x)
+                            j = min(i + 1, len(traj) - 1)
+                            v = traj[i] + (traj[j] - traj[i]) * (x - i)
+                    p.append(tenths(v))
+            out[rid] = {"m": m, "g": g, "p": p}
+        self._chart = json.dumps({"step": self.CHART_STEP_MIN, "now": n_past, "rooms": out}, separators=(",", ":"))
+        self._chart_at = now
+        return self._chart
 
     async def async_added_to_hass(self) -> None:
         @callback

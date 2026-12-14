@@ -1047,7 +1047,7 @@ SEC_GLOBALS = """  - id: alarm_state     # the Alarmo panel's state (disarmed, a
   - id: code_msg        # a line under the code ("Checking...", "Code not accepted")
     type: std::string
     initial_value: '""'
-  - id: sec_shown       # 0 the thermostat, 1 the arming page, 2 the code entry page
+  - id: sec_shown       # 0 the thermostat, 1 the arming page, 2 the code entry page, 3 the room chart
     type: int
     initial_value: "0"
 """
@@ -1324,5 +1324,125 @@ YAML = YAML.replace("""      - light.turn_on:
           then:
             - script.execute: show_thermostat
   pages:""")
+
+
+# ---- room chart: tap the measured temperature ------------------------------------------------------------------------
+CHART_TEXT_SENSOR = """  - platform: homeassistant
+    id: ha_chart
+    entity_id: sensor.room_climate_wall_screen
+    attribute: chart_json
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            ws::parse_chart(x);
+        - if:
+            condition:
+              lambda: 'return id(sec_shown) == 3;'
+            then:
+              - script.execute: chart_refresh
+"""
+
+CHART_SCRIPTS = """
+  - id: show_chart
+    mode: restart
+    then:
+      - lambda: 'id(sec_shown) = 3;'
+      - lvgl.page.show: chart_page
+      - script.execute: chart_refresh
+
+  - id: chart_refresh
+    mode: restart
+    then:
+      - lvgl.label.update:
+          id: chart_title
+          text: !lambda 'return ws::room_name(id(cur_room));'
+      - lvgl.label.update:
+          id: chart_values
+          text: !lambda 'return ws::draw_chart(id(chart_box), ws::room_id(id(cur_room)));'
+"""
+
+
+def legend(idn, x, color, text):
+    return f"""        - obj:
+            x: {x}
+            y: 404
+            width: 26
+            height: 6
+            radius: 3
+            bg_color: {color}
+            border_width: 0
+        - label:
+            id: {idn}
+            text: "{text}"
+            x: {x + 32}
+            y: 394
+            text_font: montserrat_18
+            text_color: 0xe6edf7
+"""
+
+
+CHART_PAGE = ("""    - id: chart_page
+      bg_color: 0x1c2634
+      widgets:
+""" + back_btn("btn_back_chart") + """        - label:
+            id: chart_title
+            text: ""
+            x: 120
+            y: 18
+            width: 352
+            text_align: CENTER
+            text_font: montserrat_28
+            text_color: 0xFFFFFF
+        - obj:
+            id: chart_box
+            x: 14
+            y: 76
+            width: 452
+            height: 290
+            pad_all: 0
+            border_width: 0
+            bg_opa: 0%
+            scrollable: false
+        - line:
+            id: chart_dummy             # keeps LVGL's line drawing compiled in; the chart's lines are made in wall_screen.h
+            points: [[0, 0], [1, 1]]
+            hidden: true
+""" + legend("lg_m", 20, "0xFFFFFF", "Measured") + legend("lg_g", 176, "0x5cc0ff", "Target") + legend("lg_p", 310, "0xffa64d", "Predicted")
+    + """        - label:
+            id: chart_values
+            text: ""
+            x: 0
+            y: 438
+            width: 480
+            text_align: CENTER
+            text_font: montserrat_20
+            text_color: 0xe6edf7
+""")
+
+YAML = add(YAML, "text_sensor:\n", CHART_TEXT_SENSOR)
+YAML = add(YAML, "\nscript:\n", CHART_SCRIPTS)
+YAML = YAML.rstrip("\n") + "\n" + CHART_PAGE
+YAML = YAML.replace("""            lambda: 'return id(sec_shown) == 1;'
+          then:
+            - script.execute: show_thermostat
+  pages:""", """            lambda: 'return id(sec_shown) == 1 || id(sec_shown) == 3;'
+          then:
+            - script.execute: show_thermostat
+  pages:""")
+TEMP = """            id: temp_label
+            text: "--"
+            x: 160
+            y: 206
+            width: 160
+            text_align: CENTER
+            text_font: montserrat_48
+            text_color: 0xFFFFFF
+"""
+YAML = add(YAML, TEMP, """            clickable: true             # tap the measured temperature: the room's chart
+            on_click:
+              then:
+                - script.execute: show_chart
+""")
 
 print(YAML)

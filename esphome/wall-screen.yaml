@@ -187,7 +187,7 @@ globals:
   - id: code_msg        # a line under the code ("Checking...", "Code not accepted")
     type: std::string
     initial_value: '""'
-  - id: sec_shown       # 0 the thermostat, 1 the arming page, 2 the code entry page
+  - id: sec_shown       # 0 the thermostat, 1 the arming page, 2 the code entry page, 3 the room chart
     type: int
     initial_value: "0"
   - id: cur_room
@@ -204,6 +204,20 @@ globals:
     initial_value: "2"
 
 text_sensor:
+  - platform: homeassistant
+    id: ha_chart
+    entity_id: sensor.room_climate_wall_screen
+    attribute: chart_json
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            ws::parse_chart(x);
+        - if:
+            condition:
+              lambda: 'return id(sec_shown) == 3;'
+            then:
+              - script.execute: chart_refresh
   - platform: homeassistant
     id: ha_alarm
     entity_id: alarm_control_panel.alarmo
@@ -247,6 +261,23 @@ text_sensor:
 
 
 script:
+
+  - id: show_chart
+    mode: restart
+    then:
+      - lambda: 'id(sec_shown) = 3;'
+      - lvgl.page.show: chart_page
+      - script.execute: chart_refresh
+
+  - id: chart_refresh
+    mode: restart
+    then:
+      - lvgl.label.update:
+          id: chart_title
+          text: !lambda 'return ws::room_name(id(cur_room));'
+      - lvgl.label.update:
+          id: chart_values
+          text: !lambda 'return ws::draw_chart(id(chart_box), ws::room_id(id(cur_room)));'
 
   - id: show_security
     mode: restart
@@ -738,7 +769,7 @@ lvgl:
           brightness: 45%
       - if:                                      # left on the arming page: back to the thermostat
           condition:
-            lambda: 'return id(sec_shown) == 1;'
+            lambda: 'return id(sec_shown) == 1 || id(sec_shown) == 3;'
           then:
             - script.execute: show_thermostat
   pages:
@@ -1089,6 +1120,10 @@ lvgl:
             text_align: CENTER
             text_font: montserrat_48
             text_color: 0xFFFFFF
+            clickable: true             # tap the measured temperature: the room's chart
+            on_click:
+              then:
+                - script.execute: show_chart
         - label:
             id: mode_icon
             text: "󰏦"
@@ -1643,4 +1678,101 @@ lvgl:
                   align: CENTER
                   text_font: montserrat_28
                   text_color: 0xFFFFFF
+    - id: chart_page
+      bg_color: 0x1c2634
+      widgets:
+        - button:
+            id: btn_back_chart
+            x: 8
+            y: 8
+            width: 110
+            height: 50
+            radius: 16
+            bg_color: 0x35547f
+            on_click:
+              then:
+                - script.execute: show_thermostat
+            widgets:
+              - label:
+                  text: "< Back"
+                  align: CENTER
+                  text_font: montserrat_20
+                  text_color: 0xFFFFFF
+        - label:
+            id: chart_title
+            text: ""
+            x: 120
+            y: 18
+            width: 352
+            text_align: CENTER
+            text_font: montserrat_28
+            text_color: 0xFFFFFF
+        - obj:
+            id: chart_box
+            x: 14
+            y: 76
+            width: 452
+            height: 290
+            pad_all: 0
+            border_width: 0
+            bg_opa: 0%
+            scrollable: false
+        - line:
+            id: chart_dummy             # keeps LVGL's line drawing compiled in; the chart's lines are made in wall_screen.h
+            points: [[0, 0], [1, 1]]
+            hidden: true
+        - obj:
+            x: 20
+            y: 404
+            width: 26
+            height: 6
+            radius: 3
+            bg_color: 0xFFFFFF
+            border_width: 0
+        - label:
+            id: lg_m
+            text: "Measured"
+            x: 52
+            y: 394
+            text_font: montserrat_18
+            text_color: 0xe6edf7
+        - obj:
+            x: 176
+            y: 404
+            width: 26
+            height: 6
+            radius: 3
+            bg_color: 0x5cc0ff
+            border_width: 0
+        - label:
+            id: lg_g
+            text: "Target"
+            x: 208
+            y: 394
+            text_font: montserrat_18
+            text_color: 0xe6edf7
+        - obj:
+            x: 310
+            y: 404
+            width: 26
+            height: 6
+            radius: 3
+            bg_color: 0xffa64d
+            border_width: 0
+        - label:
+            id: lg_p
+            text: "Predicted"
+            x: 342
+            y: 394
+            text_font: montserrat_18
+            text_color: 0xe6edf7
+        - label:
+            id: chart_values
+            text: ""
+            x: 0
+            y: 438
+            width: 480
+            text_align: CENTER
+            text_font: montserrat_20
+            text_color: 0xe6edf7
 

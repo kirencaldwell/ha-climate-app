@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 #include "esphome/components/json/json_util.h"
+#include <map>
+#include "lvgl.h"
 
 namespace ws {
 struct Room {
@@ -205,5 +207,112 @@ inline std::string alarm_text(const std::string &s) {
 inline std::string floor_name(int f) {
   for (auto &p : S.floor_names) if (p.first == f) return p.second;
   return f > 0 ? "Floor " + std::to_string(f) : std::string("");
+}
+
+// ---- the room chart: measured vs target vs predicted, 6 h back to 2 h ahead (sensor attribute chart_json) ----
+struct Series { std::vector<int> m, g, p; };  // tenths of a degree F, 0 = none
+struct Chart { int step = 10, now = 36; std::map<std::string, Series> rooms; };
+inline Chart C;
+
+inline void parse_chart(const std::string &text) {
+  esphome::json::parse_json(text, [](JsonObject root) -> bool {
+    Chart c;
+    c.step = root["step"] | 10;
+    c.now = root["now"] | 36;
+    for (JsonPair kv : root["rooms"].as<JsonObject>()) {
+      Series s;
+      for (JsonVariant v : kv.value()["m"].as<JsonArray>()) s.m.push_back(v.as<int>());
+      for (JsonVariant v : kv.value()["g"].as<JsonArray>()) s.g.push_back(v.as<int>());
+      for (JsonVariant v : kv.value()["p"].as<JsonArray>()) s.p.push_back(v.as<int>());
+      c.rooms[kv.key().c_str()] = s;
+    }
+    if (!c.rooms.empty()) C = c;
+    return true;
+  });
+}
+
+constexpr int CH_W = 400, CH_H = 250, CH_L = 40;  // plot area inside the chart box (left margin for the axis labels)
+struct ChartObjs {
+  lv_obj_t *line[3] = {nullptr, nullptr, nullptr};
+  lv_obj_t *now_line = nullptr, *ylab[4] = {}, *xlab[5] = {};
+  std::vector<lv_point_precise_t> pts[3];
+  lv_point_precise_t now_pts[2];
+};
+inline ChartObjs CO;
+
+inline lv_obj_t *mk_label(lv_obj_t *box, uint32_t color) {
+  lv_obj_t *l = lv_label_create(box);
+  lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+  lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
+  return l;
+}
+
+// Draws the selected room's chart into `box`; returns a one-line summary (now / target / in 1 h) for a label.
+inline std::string draw_chart(lv_obj_t *box, const std::string &room) {
+  static const uint32_t COLORS[3] = {0xFFFFFF, 0x5cc0ff, 0xffa64d};  // measured, target, predicted
+  if (CO.line[0] == nullptr) {
+    for (int k = 0; k < 3; k++) {
+      CO.line[k] = lv_line_create(box);
+      lv_obj_set_style_line_color(CO.line[k], lv_color_hex(COLORS[k]), 0);
+      lv_obj_set_style_line_width(CO.line[k], k == 0 ? 4 : 3, 0);
+      lv_obj_set_style_line_rounded(CO.line[k], true, 0);
+      if (k == 1) { lv_obj_set_style_line_dash_width(CO.line[k], 10, 0); lv_obj_set_style_line_dash_gap(CO.line[k], 6, 0); }
+    }
+    CO.now_line = lv_line_create(box);
+    lv_obj_set_style_line_color(CO.now_line, lv_color_hex(0x5d6f8a), 0);
+    lv_obj_set_style_line_width(CO.now_line, 2, 0);
+    for (auto &l : CO.ylab) l = mk_label(box, 0x8d99ad);
+    for (auto &l : CO.xlab) l = mk_label(box, 0x8d99ad);
+  }
+  auto it = C.rooms.find(room);
+  if (it == C.rooms.end() || it->second.g.empty()) {
+    for (int k = 0; k < 3; k++) lv_line_set_points(CO.line[k], nullptr, 0);
+    return "No chart data yet";
+  }
+  const Series &s = it->second;
+  const std::vector<int> *ser[3] = {&s.m, &s.g, &s.p};
+  int n = (int) s.g.size();
+  int lo = 100000, hi = -100000;
+  for (auto *v : ser) for (int x : *v) if (x > 0) { lo = std::min(lo, x); hi = std::max(hi, x); }
+  lo = (lo / 10) * 10 - 5; hi = ((hi + 9) / 10) * 10 + 5;            // whole degrees, half a degree of room
+  if (hi - lo < 40) { int mid = (hi + lo) / 2; lo = mid - 20; hi = mid + 20; }
+  auto X = [&](int k) { return (float) CH_L + (float) k * CH_W / (float) (n - 1); };
+  auto Y = [&](int v) { return (float) CH_H - (float) (v - lo) * CH_H / (float) (hi - lo); };
+  for (int k = 0; k < 3; k++) {
+    CO.pts[k].clear();
+    for (int i = 0; i < (int) ser[k]->size(); i++) {
+      int v = (*ser[k])[i];
+      if (v > 0) CO.pts[k].push_back({(lv_value_precise_t) X(i), (lv_value_precise_t) Y(v)});
+    }
+    lv_line_set_points(CO.line[k], CO.pts[k].data(), (uint32_t) CO.pts[k].size());
+  }
+  CO.now_pts[0] = {(lv_value_precise_t) X(C.now), 0};
+  CO.now_pts[1] = {(lv_value_precise_t) X(C.now), (lv_value_precise_t) CH_H};
+  lv_line_set_points(CO.now_line, CO.now_pts, 2);
+  for (int j = 0; j < 4; j++) {                                        // four temperatures up the left side
+    int v = lo + (hi - lo) * j / 3;
+    char b[12]; snprintf(b, sizeof(b), "%.0f", v / 10.0f);
+    lv_label_set_text(CO.ylab[j], b);
+    lv_obj_set_pos(CO.ylab[j], 0, (int) Y(v) - 9);
+  }
+  const int marks[5] = {0, C.now / 3, 2 * C.now / 3, C.now, n - 1};   // -6 h, -4 h, -2 h, now, +2 h
+  for (int j = 0; j < 5; j++) {
+    int mins = (marks[j] - C.now) * C.step;
+    char b[12];
+    if (mins == 0) snprintf(b, sizeof(b), "now"); else snprintf(b, sizeof(b), "%+dh", mins / 60);
+    lv_label_set_text(CO.xlab[j], b);
+    lv_obj_set_pos(CO.xlab[j], (int) X(marks[j]) - 14, CH_H + 6);
+  }
+  auto at = [&](const std::vector<int> &v, int i) { return (i >= 0 && i < (int) v.size() && v[i] > 0) ? v[i] / 10.0f : NAN; };
+  float now_m = NAN;
+  for (int i = C.now; i >= 0 && std::isnan(now_m); i--) now_m = at(s.m, i);
+  float tg = at(s.g, C.now), in1 = at(s.p, C.now + 60 / C.step);
+  char b[96];
+  char a[16], t[16], p[16];
+  if (std::isnan(now_m)) snprintf(a, sizeof(a), "--"); else snprintf(a, sizeof(a), "%.1f\u00b0", now_m);
+  if (std::isnan(tg)) snprintf(t, sizeof(t), "--"); else snprintf(t, sizeof(t), "%.1f\u00b0", tg);
+  if (std::isnan(in1)) snprintf(p, sizeof(p), "--"); else snprintf(p, sizeof(p), "%.1f\u00b0", in1);
+  snprintf(b, sizeof(b), "Now %s   Target %s   In 1 h %s", a, t, p);
+  return b;
 }
 }  // namespace ws
