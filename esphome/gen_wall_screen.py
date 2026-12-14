@@ -1445,4 +1445,83 @@ YAML = add(YAML, TEMP, """            clickable: true             # tap the meas
                 - script.execute: show_chart
 """)
 
+
+# ---- screen off when unused: dims at 3 min, black at 10 min; a touch wakes it (that touch presses nothing) ----------
+YAML = add(YAML, """  on_idle:
+    timeout: 180s
+    then:
+      - light.turn_on:
+          id: display_backlight
+          brightness: 45%
+""", "")
+YAML = YAML.replace("""  on_idle:
+    timeout: 180s
+    then:
+      - light.turn_on:
+          id: display_backlight
+          brightness: 45%
+""", """  on_idle:
+    - timeout: 180s
+      then:
+        - light.turn_on:
+            id: display_backlight
+            brightness: 45%
+""", 1)
+YAML = YAML.replace("""      - if:                                      # left on the arming page: back to the thermostat
+          condition:
+            lambda: 'return id(sec_shown) == 1 || id(sec_shown) == 3;'
+          then:
+            - script.execute: show_thermostat
+  pages:""", """        - if:                                    # left on the arming page or a chart: back to the thermostat
+            condition:
+              lambda: 'return id(sec_shown) == 1 || id(sec_shown) == 3;'
+            then:
+              - script.execute: show_thermostat
+    - timeout: 600s                              # unused for 10 min: black, as if off
+      then:
+        - if:
+            condition:
+              lambda: 'return id(sec_shown) != 2;'
+            then:
+              - script.execute: show_thermostat
+        - light.turn_off: display_backlight
+        - lvgl.pause:
+  pages:""", 1)
+WAKE = """    on_touch:
+      - light.turn_on:
+          id: display_backlight
+          brightness: 100%
+"""
+YAML = add(YAML, WAKE, "")
+YAML = YAML.replace(WAKE, """    on_touch:
+      - if:
+          condition:
+            lvgl.is_paused:
+          else:
+            - light.turn_on:
+                id: display_backlight
+                brightness: 100%
+    on_release:                        # the screen was off: this touch only wakes it (LVGL was paused, so it pressed nothing)
+      - if:
+          condition:
+            lvgl.is_paused:
+          then:
+            - lvgl.resume:
+            - lvgl.widget.redraw:
+            - light.turn_on:
+                id: display_backlight
+                brightness: 100%
+""", 1)
+YAML = YAML.replace("""          then:                                  # armed away (or someone needs the code): straight to the keypad, screen bright
+            - light.turn_on:
+                id: display_backlight
+                brightness: 100%
+""", """          then:                                  # armed away (or someone needs the code): straight to the keypad, screen bright
+            - lvgl.resume:
+            - lvgl.widget.redraw:
+            - light.turn_on:
+                id: display_backlight
+                brightness: 100%
+""", 1)
+
 print(YAML)

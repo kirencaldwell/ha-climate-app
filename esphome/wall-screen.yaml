@@ -117,9 +117,23 @@ touchscreen:
       waveshare_io_ch32v003: wave_io_hub
       number: 1
     on_touch:
-      - light.turn_on:
-          id: display_backlight
-          brightness: 100%
+      - if:
+          condition:
+            lvgl.is_paused:
+          else:
+            - light.turn_on:
+                id: display_backlight
+                brightness: 100%
+    on_release:                        # the screen was off: this touch only wakes it (LVGL was paused, so it pressed nothing)
+      - if:
+          condition:
+            lvgl.is_paused:
+          then:
+            - lvgl.resume:
+            - lvgl.widget.redraw:
+            - light.turn_on:
+                id: display_backlight
+                brightness: 100%
 
 display:
   - platform: mipi_rgb
@@ -324,6 +338,8 @@ script:
           condition:
             lambda: 'return (id(alarm_state) == "armed_away" || id(alarm_state) == "pending" || id(alarm_state) == "triggered") && id(sec_shown) != 2;'
           then:                                  # armed away (or someone needs the code): straight to the keypad, screen bright
+            - lvgl.resume:
+            - lvgl.widget.redraw:
             - light.turn_on:
                 id: display_backlight
                 brightness: 100%
@@ -762,16 +778,25 @@ lvgl:
   touchscreens:
     - touch_panel
   on_idle:
-    timeout: 180s
-    then:
-      - light.turn_on:
-          id: display_backlight
-          brightness: 45%
-      - if:                                      # left on the arming page: back to the thermostat
-          condition:
-            lambda: 'return id(sec_shown) == 1 || id(sec_shown) == 3;'
-          then:
-            - script.execute: show_thermostat
+    - timeout: 180s
+      then:
+        - light.turn_on:
+            id: display_backlight
+            brightness: 45%
+        - if:                                    # left on the arming page or a chart: back to the thermostat
+            condition:
+              lambda: 'return id(sec_shown) == 1 || id(sec_shown) == 3;'
+            then:
+              - script.execute: show_thermostat
+    - timeout: 600s                              # unused for 10 min: black, as if off
+      then:
+        - if:
+            condition:
+              lambda: 'return id(sec_shown) != 2;'
+            then:
+              - script.execute: show_thermostat
+        - light.turn_off: display_backlight
+        - lvgl.pause:
   pages:
     - id: main_page
       bg_color: 0x1c2634
