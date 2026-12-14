@@ -115,6 +115,9 @@ class Manager:
         self.vote: dict = {}  # room id -> its reading smoothed for the heat/cool vote
         self._defrost_at: dict = {}  # unit id -> last time it reported DEFROST
         self._run_start: dict = {}  # unit id -> when its current run started
+        self._stop_at: dict = {}  # unit id -> when its compressor last stopped (the cycling guard's minimum off time)
+        self._starts: dict = {}  # unit id -> deque of its compressor start times in the last hour (the start cap)
+        self.guard_held: dict = {}  # unit id -> why the cycling guard last changed its command, and when
         self._coast: dict = {}  # unit id -> {"until", "room"}: its rooms coasting on the run that just ended
         self.drives: dict[str, core.DriveState] = {}  # unit id -> its outer loop (core.drive)
         self.zone_hist: dict[str, deque] = {}  # unit id -> [(time, its rooms' weighted reading)] for the loop's rate
@@ -920,9 +923,12 @@ class Manager:
             res = core.weighted_error(mine, readings, now, settings)
             room_now = None if res is None else res[1]
             if u.id in busy:
-                self._run_start.setdefault(u.id, now)
+                if u.id not in self._run_start:
+                    self._run_start[u.id] = now
+                    self._starts.setdefault(u.id, deque()).append(now)
                 self._coast.pop(u.id, None)
             elif u.id in self._run_start:  # just stopped: its coast starts, as long as the run that caused it
+                self._stop_at[u.id] = now
                 run_s = core.elapsed(now, self._run_start.pop(u.id))
                 self._coast[u.id] = {"until": core.coast_until(now, run_s, self.drive_lead(u.id) or 0.0, settings),
                                      "room": room_now}
@@ -1000,6 +1006,8 @@ class Manager:
                     cmd.reason = f"{c.reason} -> {cmd.reason}"
             elif ctl == MODEL:
                 cmd, changed = c, False
+            if ctl == MODEL and not (exp_cmds and u.id in exp_cmds) and u.id not in defrosting:
+                cmd = self._guard(u, cmd, rooms, readings, busy, now, settings)
             else:
                 # Keep setpoints steady (inverter efficiency): small or too-frequent changes hold the previous one.
                 cmd, changed = core.stabilize(c, sent.get(u.id), now, settings)
@@ -1019,6 +1027,36 @@ class Manager:
         self._publish(now, rooms)
         await self._shadow_tick(now, rooms, units, readings, settings)
         await self._log(now, rooms, units, predicted, info)
+
+    def _guard(self, u, cmd, rooms, readings, busy, now, settings):
+        """The cycling guard (core.cycle_guard) on a model-run unit's command: minimum run and off times and a start
+        cap, whatever the planner asks; steps aside when a room it serves is past its hard limit or the house is
+        switching heat <-> cool."""
+        prev = self.last.get(u.id)
+        starts = self._starts.setdefault(u.id, deque())
+        while starts and core.elapsed(now, starts[0]) > 3600:
+            starts.popleft()
+        running = u.id in busy
+        run_s = core.elapsed(now, self._run_start[u.id]) if running and u.id in self._run_start else None
+        off_s = core.elapsed(now, self._stop_at[u.id]) if not running and u.id in self._stop_at else None
+        urgent = False
+        for r in rooms:
+            if r.unit != u.id or r.id not in readings:
+                continue
+            lo, hi = core.hard_limits(core.room_priority(r, now), settings)
+            t = readings[r.id][0]
+            urgent |= (t < lo) if cmd.mode != "cool" else (t > hi)
+        mode_change = (prev is not None and prev.mode in ("heat", "cool") and cmd.mode in ("heat", "cool")
+                       and cmd.mode != prev.mode)
+        out, why = core.cycle_guard(cmd, prev, running, run_s, off_s, len(starts), settings, urgent, mode_change)
+        if why:
+            if (self.guard_held.get(u.id) or {}).get("why", "").split(":")[0] != why.split(":")[0]:
+                _LOGGER.info("cycling guard %s: %s (asked %s %s, sending %s %s)", u.id, why, cmd.mode, cmd.setpoint,
+                             out.mode, out.setpoint)
+            self.guard_held[u.id] = {"why": why, "at": now.isoformat()}
+        else:
+            self.guard_held.pop(u.id, None)
+        return out
 
     async def _shadow_tick(self, now, rooms, units, readings, settings):
         """Feed the model-based controller ("would do") and its accuracy tracking; plan in an executor job."""

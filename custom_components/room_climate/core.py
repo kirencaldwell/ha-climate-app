@@ -10,7 +10,7 @@ instead of stopping and starting.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -115,6 +115,11 @@ class Settings:
     # House-wide hard limits: a room past these outweighs any priority.
     floor: float = 63.0  # below every schedule's night target, so a target at 65 doesn't sit on the hard limit
     ceiling: float = 72.0
+    # The cycling guard (cycle_guard): what every model-run unit must respect, whatever the planner asks. 0 turns
+    # each part off. Starts and stops are the compressor's (hvac_action heating/cooling), not commands.
+    min_run_min: float = 15.0   # once a unit starts, nothing we send may stop it for this long
+    min_off_min: float = 10.0   # once it stops, nothing we send may start it for this long
+    max_starts_h: int = 3       # and nothing we send may start it a 4th time within an hour
     dont_care_floor: float = 55.0    # the hard limits for a room at weight 0 ("don't care"): only protect the house
     dont_care_ceiling: float = 80.0
     hard_weight: float = 20.0
@@ -932,3 +937,48 @@ def diagnose(unit: Unit, rooms: list[Room], readings: dict[str, tuple[float, dat
         "offset": None if (res is None or unit_temp is None) else round(unit_temp - res[1], 1),
         "rooms": items, "driver": driver["id"] if driver and abs(driver["pull"]) > 0 else None,
     }
+
+
+def cycle_guard(cmd: "Command", prev: "Optional[Command]", running: bool, run_s: Optional[float],
+                off_s: Optional[float], starts_last_h: int, settings: "Settings", urgent: bool = False,
+                mode_change: bool = False) -> tuple["Command", Optional[str]]:
+    """Keep a unit from short cycling: the planner replans every few minutes and can ask a unit to stop just after
+    it started, or start just after it stopped. Returns (command to send, why it was changed or None).
+
+    running/run_s: the compressor is running, for run_s seconds. off_s: seconds since it last stopped (None: not
+    seen). starts_last_h: compressor starts in the last hour. While locked, only the direction that would change the
+    compressor's state is blocked: a running unit may still be pushed harder, a resting one may still be turned down
+    or off. `urgent`: a room it serves is past its hard limit on the side this unit fixes (the guard steps aside).
+    `mode_change`: the house is switching heat <-> cool (rare, gated on its own; the guard steps aside)."""
+    if urgent or mode_change or prev is None:
+        return cmd, None
+    fam = lambda m: None if m in (None, "off") else ("cool" if m == "cool" else "heat")  # "auto" acts as heat here
+    prev_on, new_on = fam(prev.mode) is not None, fam(cmd.mode) is not None
+    if running:
+        if settings.min_run_min <= 0 or run_s is None or run_s >= settings.min_run_min * 60 or not prev_on:
+            return cmd, None
+        left = (settings.min_run_min * 60 - run_s) / 60
+        why = f"min run: on {run_s / 60:.0f} min, {left:.0f} more before a stop"
+        if not new_on or fam(cmd.mode) != fam(prev.mode):
+            return replace(prev, reason=f"{cmd.reason} [held: {why}]"), why
+        if cmd.setpoint is not None and prev.setpoint is not None:
+            lower = cmd.setpoint < prev.setpoint if fam(cmd.mode) == "heat" else cmd.setpoint > prev.setpoint
+            if lower:  # easing off could stop it: keep at least the push it started on
+                return replace(cmd, setpoint=prev.setpoint, raw=prev.setpoint,
+                               reason=f"{cmd.reason} [held: {why}]"), why
+        return cmd, None
+    # resting
+    why = None
+    if settings.min_off_min > 0 and off_s is not None and off_s < settings.min_off_min * 60:
+        why = f"min off: stopped {off_s / 60:.0f} min ago, {(settings.min_off_min * 60 - off_s) / 60:.0f} more before a start"
+    elif settings.max_starts_h > 0 and starts_last_h >= settings.max_starts_h:
+        why = f"start cap: {starts_last_h} starts in the last hour"
+    if why is None or not new_on:
+        return cmd, None
+    if not prev_on or fam(cmd.mode) != fam(prev.mode):
+        return replace(prev, reason=f"{cmd.reason} [held: {why}]"), why  # stays off (or in its mode)
+    if cmd.setpoint is not None and prev.setpoint is not None:
+        harder = cmd.setpoint > prev.setpoint if fam(cmd.mode) == "heat" else cmd.setpoint < prev.setpoint
+        if harder:  # pushing it could start it: keep the setpoint it is resting at
+            return replace(cmd, setpoint=prev.setpoint, raw=prev.setpoint, reason=f"{cmd.reason} [held: {why}]"), why
+    return cmd, None
