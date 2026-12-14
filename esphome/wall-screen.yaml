@@ -377,6 +377,7 @@ script:
       - script.execute: ui_refresh
 
 lvgl:
+  rotation: 180                        # mounted upside down: LVGL turns the picture and the touches (the panel can't flip vertically)
   buffer_size: 25%
   displays:
     - lcd_display
