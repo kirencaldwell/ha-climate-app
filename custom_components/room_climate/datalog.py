@@ -26,15 +26,23 @@ def append(directory: str, row: dict, now: datetime) -> None:
     with open(path, "a", encoding="utf-8") as f:
         f.write(lead + json.dumps(row, separators=(",", ":"), default=str) + "\n")
     for name in os.listdir(directory):
-        if name.endswith(".jsonl") and name != today:
+        if name.endswith(".jsonl") and name < today:  # only earlier days: a late row for yesterday mustn't close today
             _gzip(os.path.join(directory, name))
 
 
 def _gzip(path: str) -> None:
-    tmp = path + ".gz.tmp"
-    with open(path, "rb") as src, gzip.open(tmp, "wb") as dst:
-        shutil.copyfileobj(src, dst)
-    os.replace(tmp, path + ".gz")  # the .gz appears complete or not at all
+    """Compress a finished day. If that day already has a .gz (a row stamped just before midnight landed in a plain
+    file after the day was compressed), the plain rows are added to it as one more gzip member: gzip readers read
+    concatenated members as one stream. Replacing the .gz instead lost whole days to a one-line file."""
+    gz = path + ".gz"
+    tmp = gz + ".tmp"
+    with open(tmp, "wb") as out:
+        if os.path.exists(gz):
+            with open(gz, "rb") as old:
+                shutil.copyfileobj(old, out)  # the day's earlier rows, untouched
+        with open(path, "rb") as src, gzip.open(out, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+    os.replace(tmp, gz)  # the .gz appears complete or not at all
     os.remove(path)
 
 

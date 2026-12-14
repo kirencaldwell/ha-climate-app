@@ -264,6 +264,25 @@ def test_joint_planner_as_the_live_decision():
     assert sh2.live_reason is None
 
 
+def test_joint_planner_after_a_restart_with_a_unit_on_its_own_thermostat_in_heat():
+    # 12-13: after a restart the house is "off"; with Bedroom 3's unit on its own thermostat in heat the plan has no
+    # "off" to compare with, and choosing the house mode raised KeyError 'off' (every unit left uncontrolled ~30 min).
+    truth, rooms, units, s = _house()
+    start = datetime.fromisoformat("2026-10-16T03:00:00-07:00")
+    w = coupled.Weather(start, 2, mean=50, seed=5)
+    temps = {r.id: 64.0 for r in rooms}
+    actual = {u.id: {"mode": "off", "setpoint": None, "running": False} for u in units}
+    actual["minisplit_2"] = {"mode": "heat", "setpoint": 66.0, "running": False}
+    live = dataclasses.replace(s, model_planner="joint")
+    sh = mpc.ShadowPlanner()
+    sh.set_model(truth)
+    sh.run(start, rooms, units, temps, actual, w.outdoor(start), w.sun, live, fixed={"minisplit_2": ("heat", 66.0)})
+    assert sh.jerror is None, sh.jerror
+    assert sh.jplan is not None and sh.jhouse.mode == "heat"
+    assert sh.decision["minisplit_2"]["mode"] == "thermostat"
+    assert all(d["mode"] in ("heat", "off") for u, d in sh.decision.items() if u != "minisplit_2")
+
+
 def test_readiness_can_skip_only_the_fit_check():
     truth, rooms, units, s = _house()
     sh = mpc.ShadowPlanner()
