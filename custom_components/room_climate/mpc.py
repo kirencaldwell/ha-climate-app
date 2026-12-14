@@ -546,9 +546,15 @@ class ShadowPlanner:
             p = self.joint.plan(self.model, rooms, units, temps, now, self.jhouse, running, outdoor, sun_at, settings, **kw)
         mode = self.jhouse.mode
         from_off = mode not in ("heat", "cool")
-        if from_off:
+        forced = next((f[0] for f in fixed.values() if f[0] in ("heat", "cool")), None)
+        if from_off and forced:
+            # A unit on its own thermostat already sets the shared mode, and the planner had no "off" to compare
+            # with (after a restart this raised KeyError 'off' and left every unit uncontrolled).
+            self.jhouse = core.HouseState(forced, now)
+        elif from_off:
             want = p.mode if p.mode != "off" else "heat"
-            benefit = 0.0 if p.mode == "off" else p.by_mode["off"]["cost"] - p.cost
+            off_cost = p.by_mode.get("off", {}).get("cost", p.cost)
+            benefit = 0.0 if p.mode == "off" else off_cost - p.cost
             self.jhouse, _ = core.choose_mode(benefit if want == "heat" else 0.0, benefit if want == "cool" else 0.0,
                                               self.jhouse, now, settings)
         elif p.mode != mode:
@@ -639,7 +645,7 @@ class ShadowPlanner:
             # Starting from off: the "demand" is how much better the best mode is than staying off; same start
             # threshold and confirmation time as today's controller.
             want = p.mode if p.mode != "off" else "heat"
-            benefit = 0.0 if p.mode == "off" else p.by_mode["off"]["cost"] - p.cost
+            benefit = 0.0 if p.mode == "off" else p.by_mode.get("off", {}).get("cost", p.cost) - p.cost
             self.house, _ = core.choose_mode(benefit if want == "heat" else 0.0, benefit if want == "cool" else 0.0,
                                              self.house, now, settings)
             setpoints = p.by_mode.get(self.house.mode, {}).get("setpoints", {})
