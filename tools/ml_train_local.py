@@ -157,7 +157,7 @@ def starts_ok(starts, min_starts=4, share=0.6):
     return not bad, "; ".join(bad)
 
 
-def learned_nightly(force=False):
+def learned_nightly(force=False, dry=False):
     """The learned house model the planner predicts with (learned.py), promoted only through the nightly gate
     (tools/nightly_gate.py):
 
@@ -213,6 +213,10 @@ def learned_nightly(force=False):
                                   if isinstance(v, dict)}}
         if not g["pass"]:
             out["push"] = "not pushed: the gate failed it: " + "; ".join(g.get("fails", []))
+            print(out["push"], flush=True)
+            return out
+        if dry:
+            out["push"] = "dry run: passed, not trained on everything or pushed"
             print(out["push"], flush=True)
             return out
         pk, js = os.path.join(WORK, "learned.pkl"), os.path.join(WORK, "room_climate_learned.json")
@@ -308,7 +312,11 @@ def main():
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--push", action="store_true", help="send the blend to the Green if it beats physics at every horizon")
     ap.add_argument("--push-force", action="store_true", help="send it whatever the walk-forward says")
+    ap.add_argument("--learned-dry-run", action="store_true", help="only the learned model's gate, nothing pushed, then stop")
     a = ap.parse_args()
+    if a.learned_dry_run:
+        print(json.dumps(learned_nightly(dry=True), indent=1, default=str)[:4000])
+        return
     t0 = time.time()
     if a.sync:
         sys.argv = [sys.argv[0]]

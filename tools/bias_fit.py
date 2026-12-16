@@ -28,8 +28,8 @@ sys.path.append(os.path.join(HERE, "..", "custom_components", "room_climate"))
 import learned_house as lh  # noqa: E402
 import model as hm  # noqa: E402
 
-QS = (1e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2)     # bias wander per 15 min (F^2)
-RS = (0.002, 0.005, 0.01, 0.02, 0.05, 0.1)    # one-step error variance (F^2)
+QS = (1e-7, 1e-6, 1e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2)     # bias wander per 15 min (F^2)
+RS = (0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.3, 1.0)    # one-step error variance (F^2)
 
 
 def kalman(e, q, r, b0=0.0, p0=0.05):
@@ -51,6 +51,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True); ap.add_argument("--model", required=True); ap.add_argument("--cut-at", required=True)
     ap.add_argument("--out")
+    ap.add_argument("--select", choices=("likelihood", "2h"), default="likelihood",
+                    help="choose q, r by one-step likelihood (textbook) or by 2 h forecast error on the training days (for control)")
     a = ap.parse_args()
     L = lh.Log(lh.load_days(a.data))
     m = hm.HouseModel.from_dict(json.load(open(a.model)))
@@ -77,7 +79,15 @@ def main():
         ek = e[:, k]
         if np.isnan(ek[tr]).all():
             continue
-        best = max(((kalman(ek[:len(tr)], q, r)[0], q, r) for q in QS for r in RS), key=lambda x: x[0])
+        if a.select == "likelihood":
+            best = max(((kalman(ek[:len(tr)], q, r)[0], q, r) for q in QS for r in RS), key=lambda x: x[0])
+        else:
+            def train_2h(q, r):
+                _, bf = kalman(ek[:len(tr)], q, r)
+                v = [(p8[g, k] + bf[g] * lh.NB - L.T[grid[g] + lh.HORIZON, k]) for g in tr
+                     if p8[g, k] == p8[g, k] and L.T[grid[g] + lh.HORIZON, k] == L.T[grid[g] + lh.HORIZON, k]]
+                return -sum(x * x for x in v) / max(1, len(v))
+            best = max(((train_2h(q, r), q, r) for q in QS for r in RS), key=lambda x: x[0])
         _, q, r = best
         _, before = kalman(ek, q, r)                     # run causally over everything
         raw, cor = [], []
