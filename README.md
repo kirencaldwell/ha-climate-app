@@ -62,6 +62,12 @@ actually did, vs "nothing changes"), predicted-vs-actual charts and the learned 
   switches, setpoint moves and energy. Priorities and their schedules are the weights.
   A room at priority 0 ("don't care", e.g. an empty bedroom) costs nothing inside `dont_care_floor`..`dont_care_ceiling`
   (55-80 F), doesn't count toward heating vs cooling or the house error; the card's tiers are 0, 2 and 10.
+- Cycling guard (`core.cycle_guard`, applied to every unit the model runs): whatever the planner asks, once a
+  compressor starts nothing we send may stop it for `min_run_min` (15), once it stops nothing may start it for
+  `min_off_min` (10), and nothing may start it a 4th time within an hour (`max_starts_h`, 3). Only the direction that
+  would flip the compressor is held (a running unit can still be pushed harder, a resting one turned down or off);
+  it steps aside for a room past its hard limit and for a house heat <-> cool switch. 0 turns a part off. A unit that
+  stops on its own at its setpoint isn't ours to hold. Holds show in the unit's reason as `[held: ...]`.
 - `custom_components/room_climate/datalog.py` – the minute log in `/config/room_climate_data` the model learns from.
 - `custom_components/room_climate/fit.py` – fits the model to logs (pure Python; non-negative ridge regression on
   30-min windows, unit sensor rooms detected from the log) and checks it by predicting held-out data 2 h ahead; a fit

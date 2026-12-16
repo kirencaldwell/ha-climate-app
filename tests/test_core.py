@@ -906,3 +906,37 @@ def test_a_unit_whose_rooms_are_all_dont_care_still_diagnoses():
     rooms = [Room("a", "A", "u", priority=0, default_temp=65)]
     d = core.diagnose(u, rooms, {"a": (70.0, MON)}, None, UnitState(), None, MON, s)
     assert d["rooms"][0]["weight_pct"] == 0.0 and d["rooms"][0]["pull"] == 0.0
+
+
+def test_cycle_guard_minimum_run_minimum_off_and_start_cap():
+    s = core.Settings()  # 15 min run, 10 min off, 3 starts an hour
+    heat = core.Command("heat", 68.0, "plan")
+    # Running 5 min: a stop (off, or a setpoint dropped below the room) is held; pushing harder is fine.
+    for ask in (core.Command("off", None, "plan"), core.Command("heat", 65.0, "plan")):
+        out, why = core.cycle_guard(ask, heat, True, 300, None, 1, s)
+        assert why and why.startswith("min run") and out.mode == "heat" and out.setpoint == 68.0
+    out, why = core.cycle_guard(core.Command("heat", 70.0, "plan"), heat, True, 300, None, 1, s)
+    assert why is None and out.setpoint == 70.0
+    out, why = core.cycle_guard(core.Command("off", None, "plan"), heat, True, 16 * 60, None, 1, s)
+    assert why is None and out.mode == "off"  # ran long enough
+    # Stopped 4 min ago: a start (off -> heat, or a setpoint pushed up) is held; resting harder is fine.
+    off = core.Command("off", None, "plan")
+    out, why = core.cycle_guard(heat, off, False, None, 240, 1, s)
+    assert why.startswith("min off") and out.mode == "off"
+    out, why = core.cycle_guard(core.Command("heat", 70.0, "plan"), heat, False, None, 240, 1, s)
+    assert why.startswith("min off") and out.setpoint == 68.0
+    out, why = core.cycle_guard(core.Command("heat", 64.0, "plan"), heat, False, None, 240, 1, s)
+    assert why is None and out.setpoint == 64.0
+    out, why = core.cycle_guard(heat, off, False, None, 11 * 60, 1, s)
+    assert why is None and out.mode == "heat"  # rested long enough
+    # A 4th start within the hour is held even after the minimum off time.
+    out, why = core.cycle_guard(heat, off, False, None, 30 * 60, 3, s)
+    assert why.startswith("start cap") and out.mode == "off"
+    # It steps aside for a room past its hard limit, a house heat <-> cool switch, and a first command.
+    assert core.cycle_guard(heat, off, False, None, 60, 3, s, urgent=True) == (heat, None)
+    assert core.cycle_guard(core.Command("cool", 72.0), heat, True, 60, None, 1, s, mode_change=True)[1] is None
+    assert core.cycle_guard(heat, None, False, None, 60, 3, s) == (heat, None)
+    # Zero turns each part off.
+    s0 = core.Settings(min_run_min=0, min_off_min=0, max_starts_h=0)
+    assert core.cycle_guard(off, heat, True, 60, None, 9, s0)[1] is None
+    assert core.cycle_guard(heat, off, False, None, 60, 9, s0)[1] is None
