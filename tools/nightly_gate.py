@@ -155,6 +155,8 @@ def sign_checks(L, lm, cfg, lo: int, hi: int, every=120) -> dict:
             own_mean = lambda p, s_: sum(p[s_][k] for k in ks) / len(ks)
             run1, run2 = own_mean(res["run"], 3) - own_mean(res["off"], 3), own_mean(res["run"], 7) - own_mean(res["off"], 7)
             idle2 = own_mean(res["idle"], 7) - own_mean(res["off"], 7)
+            if any(v != v for v in (run1, run2, idle2)):   # a room without a reading: nothing to check here
+                continue
             when = f"{(L.t0 + timedelta(minutes=i)):%m-%d %H:%M}"
             for ok, what in ((run2 >= SIGN_TOL, f"{u} RUN vs OFF at 2 h: own rooms {run2:+.2f} F"),
                              (idle2 >= -SIGN_TOL, f"{u} IDLE vs OFF at 2 h: own rooms {idle2:+.2f} F"),
