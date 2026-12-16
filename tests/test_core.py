@@ -940,3 +940,30 @@ def test_cycle_guard_minimum_run_minimum_off_and_start_cap():
     s0 = core.Settings(min_run_min=0, min_off_min=0, max_starts_h=0)
     assert core.cycle_guard(off, heat, True, 60, None, 9, s0)[1] is None
     assert core.cycle_guard(heat, off, False, None, 60, 9, s0)[1] is None
+
+
+def test_exploration_nudge_is_off_by_default_fixed_per_block_and_reproducible():
+    from datetime import datetime, timedelta
+    now = datetime.fromisoformat("2026-12-16T10:00:00-08:00")
+    assert core.dither_offset("air_handler", now, core.Settings()) == 0.0
+    s = core.Settings(explore_dither_f=0.5, explore_block_min=45)
+    block0 = int(now.timestamp() // 2700) * 2700
+    t0 = datetime.fromtimestamp(block0, now.tzinfo)
+    v = core.dither_offset("air_handler", t0, s)
+    assert v in (-0.5, 0.0, 0.5)
+    assert core.dither_offset("air_handler", t0 + timedelta(minutes=44), s) == v      # held for the block
+    vals = {core.dither_offset("air_handler", t0 + timedelta(minutes=45 * k), s) for k in range(60)}
+    assert vals == {-0.5, 0.0, 0.5}                                                      # all three levels occur
+    assert core.dither_offset("air_handler", t0, core.Settings(explore_dither_f=0.5, explore_seed=2)) in (-0.5, 0.0, 0.5)
+
+
+def test_exploration_nudge_only_near_target_and_never_on_skipped_rooms():
+    from datetime import datetime
+    now = datetime.fromisoformat("2026-12-16T10:00:00-08:00")
+    rooms = [core.Room(id="kitchen", name="k", unit="air_handler", sensor="x", default_temp=68),
+             core.Room(id="bedroom_3", name="b", unit="minisplit_2", sensor="x", default_temp=66)]
+    s = core.Settings(explore_dither_f=0.5)
+    assert core.dither_allowed("air_handler", rooms, {"kitchen": 68.4}, now, s)
+    assert not core.dither_allowed("air_handler", rooms, {"kitchen": 66.0}, now, s)      # 2 F off target
+    assert not core.dither_allowed("minisplit_2", rooms, {"bedroom_3": 66.0}, now, s)    # skipped room
+    assert not core.dither_allowed("air_handler", rooms, {}, now, s)                     # no reading

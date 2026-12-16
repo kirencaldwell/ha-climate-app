@@ -468,3 +468,42 @@ def test_learned_state_works_for_a_model_without_the_history_window():
     w = coupled.Weather(datetime.fromisoformat("2026-10-16T00:00:00-07:00"), 2, mean=52, seed=5)
     ls = sh.learned_state(sim.now, temps, actual, w.outdoor(sim.now), w.sun)
     assert "wx" not in ls and len(ls["outdoor"]) == 8
+
+
+def test_drift_monitor_rolls_back_to_the_previous_model_then_physics():
+    import core as c_
+    class M:
+        def __init__(self, name): self.meta = {"exported": name, "gate": {"pass": True, "bias_120": {"bed": -0.5}}}
+    sh = mpc.ShadowPlanner()
+    a, b = M("A"), M("B")
+    sh.set_learned(a); sh.set_learned(b)
+    assert sh.learned is b and sh.learned_prev is a
+    t = datetime.fromisoformat("2026-12-16T00:00:00-08:00")
+    for q in range(6):   # what the gate measured (-0.5) plus noise: no trip
+        sh.lobs.scores.append((t + timedelta(minutes=30 * q), "bed", -0.5 + (0.3 if q % 2 else -0.3), 0.0))
+    sh._monitor(t + timedelta(hours=3), c_.Settings())
+    assert sh.learned is b and not sh.rollbacks
+    for q in range(6, 20):   # 2 F colder than expected, for hours
+        sh.lobs.scores.append((t + timedelta(minutes=30 * q), "bed", -2.5, 0.0))
+    sh._monitor(t + timedelta(hours=10), c_.Settings())
+    assert sh.learned is a and sh.rollbacks[-1]["from"] == "B" and sh.rollbacks[-1]["to"] == "A"
+    for q in range(20, 40):
+        sh.lobs.scores.append((t + timedelta(minutes=30 * q), "bed", -2.5, 0.0))
+    sh._monitor(t + timedelta(hours=20), c_.Settings())
+    assert sh.learned is None and sh.rollbacks[-1]["to"] == "physics"
+    s = mpc.ShadowPlanner()   # survives a restart
+    import json as j_
+    s.load_state(j_.loads(j_.dumps(sh.to_state(), default=str)), t + timedelta(hours=20))
+    assert [r["from"] for r in s.rollbacks] == ["B", "A"]
+
+
+def test_drift_monitor_can_be_switched_off():
+    import core as c_
+    class M:
+        meta = {"exported": "B"}
+    sh = mpc.ShadowPlanner(); sh.set_learned(M())
+    t = datetime.fromisoformat("2026-12-16T00:00:00-08:00")
+    for q in range(20):
+        sh.lobs.scores.append((t + timedelta(minutes=30 * q), "bed", 3.0, 0.0))
+    sh._monitor(t + timedelta(hours=10), c_.Settings(learned_rollback=False))
+    assert sh.learned is not None and not sh.rollbacks and sh.monitor["bed"][0] > mpc.CUSUM_H

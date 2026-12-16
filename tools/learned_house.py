@@ -19,7 +19,7 @@ import glob
 import gzip
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 
@@ -88,6 +88,7 @@ class Log:
         self.sunv = [None] * n                    # (elev, az, ghi, dni, dhi) for the physics comparison
         self.S = np.full((n, 4), np.nan)          # the sun as the Green's sun_at gives it: h, e, s, w (wx)
         self.P = np.full((n, nu), np.nan); self.F = np.full((n, nu), np.nan)   # unit input power (W), compressor frequency (Hz)
+        self.X = np.zeros((n, nu))                # the exploration nudge in force (F; core.dither_offset), 0 when none
         for r in recs:
             i = int((datetime.fromisoformat(r["t"]) - self.t0).total_seconds() // 60)
             if not 0 <= i < n:
@@ -114,6 +115,8 @@ class Log:
             self.sun[i] = sn.get("ghi") or 0.0
             self.sunv[i] = (sn.get("elev"), sn.get("az"), sn.get("ghi") or 0.0, sn.get("dni") or 0.0, sn.get("dhi") or 0.0)
             self.S[i] = sun_hesw(sn, (r.get("weather") or {}).get("cloud"))
+            for j, k in enumerate(self.units):
+                self.X[i, j] = float((r.get("explore") or {}).get(k, 0.0) or 0.0)
             ex = r.get("extra") or {}
             for j, k in enumerate(self.units):
                 u = (r.get("units") or {}).get(k) or {}
@@ -238,6 +241,48 @@ def wx_state(L, i):
         w = slice(i + s_ * STEP + 1, i + (s_ + 1) * STEP + 1)
         plan.append({"out": nan(np.nanmean(L.out[w])), "sun": [nan(v) for v in np.nanmean(L.S[w], axis=0)]})
     return {"lags": {str(g): [nan(v) for v in L.T[i - g]] for g in sorted(set(HIST_LAGS) | {60, 180})}, "hours": hours, "plan": plan}
+
+
+def align(L, rooms, units):
+    """A view of the log in a model's room and unit order (as the Green builds it): a room the log lacks is NaN, a unit's
+    reading the log lacks is the rooms' mean. Unit-indexed arrays must already match (same units, same order)."""
+    import copy
+    if list(units) != list(L.units):
+        raise ValueError(f"units differ: model {units}, log {L.units}")
+    if list(rooms) == list(L.rooms):
+        return L
+    A = copy.copy(L)
+    nr = len(L.rooms)
+    T = np.full((L.n, len(rooms) + len(units)), np.nan)
+    for k, r in enumerate(rooms):
+        if r in L.rooms:
+            T[:, k] = L.T[:, L.rooms.index(r)]
+    with np.errstate(all="ignore"):
+        mean = np.nanmean(L.T[:, :nr], axis=1)
+    for j in range(len(units)):
+        col = L.T[:, nr + j]
+        T[:, len(rooms) + j] = np.where(np.isnan(col), mean, col)
+    A.T, A.rooms = T, list(rooms)
+    return A
+
+
+def green_inputs(L, i, plan=None, steps=NB):
+    """Everything learned.LearnedHouse.rollout takes at minute i, built from the log exactly as training sees it (the
+    parity test checks the two agree): (args, kwargs). plan: per block, per unit (mode index, setpoint, fan auto); default
+    the commands really sent (each block's as it stood 2 min in)."""
+    nu = len(L.units)
+    if plan is None:
+        plan = [[(int(L.mode[i + s_ * STEP + 2, j]), None if L.sp[i + s_ * STEP + 2, j] != L.sp[i + s_ * STEP + 2, j]
+                  else float(L.sp[i + s_ * STEP + 2, j]), float(L.fan_auto[i + s_ * STEP, j])) for j in range(nu)] for s_ in range(steps)]
+    T0 = [float(v) for v in L.T[i]]
+    fill = lambda row: [float(v) if v == v else T0[k] for k, v in enumerate(row)]
+    past = [[float(v) for v in np.nan_to_num(np.nanmean(L.run[i - 59 + 15 * q:i - 44 + 15 * q], axis=0))] for q in range(4)]
+    out = [float(np.nanmean(L.out[i + STEP * q + 1:i + STEP * q + STEP + 1])) for q in range(NB)]
+    sun = [float(np.nanmean(L.sun[i + STEP * q + 1:i + STEP * q + STEP + 1])) for q in range(NB)]
+    t = L.t0 + timedelta(minutes=i)
+    args = (T0, fill(L.T[i - 15]), fill(L.T[i - 30]), past, [float(v) for v in L.since[i]], [float(v) for v in np.nan_to_num(L.run[i])],
+            t.hour * 60 + t.minute, plan, out, sun)
+    return args, {"steps": steps, "wx": wx_state(L, i)}
 
 
 def room_x2(T, tr15, tr30, blocks, gaps, out, sun, k, nT, leak=None, wx=None):
@@ -610,7 +655,8 @@ def main():
     if a.save:
         import pickle
         with open(a.save, "wb") as f:
-            pickle.dump({"rooms": L.rooms, "units": L.units, "unit_models": unit_models, "room_models": room_models, "linear": linear, "leak": bool(a.leak), "wx": bool(a.wx)}, f)
+            pickle.dump({"rooms": L.rooms, "units": L.units, "unit_models": unit_models, "room_models": room_models, "linear": linear, "leak": bool(a.leak), "wx": bool(a.wx),
+                         "meta": {"trained_until": (L.t0 + timedelta(minutes=min(cut, L.n))).isoformat()}}, f)
         print("saved", a.save)
 
 

@@ -37,6 +37,8 @@ except ImportError:  # offline
     import optimizer  # type: ignore
 
 HORIZONS_MIN = (30, 60, 120)
+CUSUM_K = 0.5      # F: drift allowance per 2 h forecast before the learned model's monitor accumulates
+CUSUM_H = 5.0      # F: accumulated drift that trips a rollback (e.g. ten forecasts 1 F further off than the gate measured)
 WX_KEEP = timedelta(minutes=375)   # the learned model's history window (6 h) plus slack
 SUNK = ("h", "e", "s", "w")
 LMODES = ("heat", "cool", "dry", "fan_only", "off")   # learned.MODES
@@ -108,6 +110,10 @@ class ShadowPlanner:
         # The learned model's history window (learned.py wx): one entry a minute for WX_KEEP, per unit the command (mode
         # index, setpoint, fan auto), heating/cooling 1/0, input power (W) and compressor speed (Hz); outdoor; the sun h/e/s/w.
         self.wxlog: deque = deque()
+        self.learned_prev = None       # the model before the current one: what a rollback goes back to
+        self.monitor: dict = {}        # room -> [CUSUM up, CUSUM down] on the current model's 2 h errors (lobs scores)
+        self.monitor_seen = None       # time of the last score the monitor has taken in
+        self.rollbacks: list = []      # what the monitor did: [{"at", "room", "from", "to", "why"}], newest last
         self.lobs = learned_observer.LearnedObserver()   # the learned model's observer, in shadow (scores itself, never plans)
         self.run_changed: dict = {}      # unit id -> when it last started or stopped
         self.lagged: dict = {}  # unit id -> effective output now (model.step), followed from what the units really do
@@ -230,6 +236,45 @@ class ShadowPlanner:
                                 "why": f"model: {name} → {rec}; the next 2 h plan's cost {base:.0f} → {now_cost:.0f} ({100 * (1 - now_cost / base):.0f}% less)"
                                        + (f" (its reported state is only ~{100 * sure:.0f}% sure: check it)" if sure < 0.7 else "")}
         return out
+
+    def set_learned(self, lm, keep_prev: bool = True):
+        """A new learned model (or None: physics): the monitor and the observer's scores start afresh for it."""
+        if keep_prev and self.learned is not None and lm is not self.learned:
+            self.learned_prev = self.learned
+        self.learned = lm
+        self.monitor, self.monitor_seen = {}, None
+        self.lobs.scores.clear(); self.lobs.forecasts.clear(); self.lobs.pending.clear()
+
+    def _monitor(self, now: datetime, settings):
+        """CUSUM per room on the learned model's 2 h forecast errors (the shadow observer scores raw forecasts every 30 min),
+        measured against the bias the nightly gate found. A sustained drift swaps the model for the previous one, or for
+        the thermal model when that was already tried."""
+        lm = self.learned
+        if lm is None:
+            return
+        gate = (getattr(lm, "meta", None) or {}).get("gate") or {}
+        expect = gate.get("bias_120") or {}
+        tripped = None
+        for t, room, raw, _ in self.lobs.scores:
+            if self.monitor_seen is not None and t <= self.monitor_seen:
+                continue
+            e = raw - float(expect.get(room, 0.0))
+            up, dn = self.monitor.get(room, [0.0, 0.0])
+            up, dn = max(0.0, up + e - CUSUM_K), max(0.0, dn - e - CUSUM_K)
+            self.monitor[room] = [up, dn]
+            if tripped is None and max(up, dn) > CUSUM_H:
+                tripped = (room, "too warm" if up > dn else "too cold", round(max(up, dn), 2))
+        if self.lobs.scores:
+            self.monitor_seen = max(t for t, *_ in self.lobs.scores)
+        if tripped is None or not getattr(settings, "learned_rollback", True):
+            return
+        room, how, s = tripped
+        frm = (getattr(lm, "meta", None) or {}).get("exported")
+        back = self.learned_prev if self.learned_prev is not None and self.learned_prev is not lm else None
+        self.rollbacks = (self.rollbacks + [{"at": now.isoformat(), "room": room, "why": f"{room} predicted {how} (CUSUM {s} F)",
+                                             "from": frm, "to": (getattr(back, "meta", None) or {}).get("exported") if back else "physics"}])[-10:]
+        self.learned_prev = None
+        self.set_learned(back, keep_prev=False)
 
     def _wx_entry_at(self, t: datetime):
         """The history entry at or just after t (within 3 min), None if the log doesn't reach it."""
@@ -615,6 +660,7 @@ class ShadowPlanner:
             try:
                 ls = self.learned_state(now, temps, actual, outdoor, sun_at)
                 self.lobs.tick(now, self.learned, ls, self.learned_plan_from, {r: temps.get(r) for r in self.learned.rooms})
+                self._monitor(now, settings)
             except Exception as e:  # noqa: BLE001
                 self.lobs.error = f"{type(e).__name__}: {e}"
 
@@ -823,6 +869,7 @@ class ShadowPlanner:
                 "readings": {r: [[iso(t), v] for t, v in d] for r, d in self.readings.items()},
                 "observer": self.observer.to_state(),
                 "learned_observer": self.lobs.to_state(),
+                "rollbacks": self.rollbacks,
                 "wxlog": [{**e, "t": iso(e["t"])} for e in self.wxlog],
                 "inlets": {u: [[iso(t), v] for t, v in d] for u, d in self.inlets.items()},
                 "ml_errors": [[iso(t), r, h, round(e, 3), round(p, 3)] for t, r, h, e, p in self.ml_errors]}
@@ -838,6 +885,7 @@ class ShadowPlanner:
         self.readings = {r: deque((p(t), v) for t, v in pts if p(t) >= keep_since) for r, pts in d.get("readings", {}).items()}
         self.observer.load_state(d.get("observer"))
         self.lobs.load_state(d.get("learned_observer"))
+        self.rollbacks = list(d.get("rollbacks") or [])[-10:]
         wx_since = now - WX_KEEP
         self.wxlog = deque({**e, "t": p(e["t"]), **{k: tuple(v) for k, v in e.items() if isinstance(v, list) and k != "sun"}}
                            for e in d.get("wxlog", []) if p(e["t"]) >= wx_since)
@@ -921,7 +969,10 @@ class ShadowPlanner:
                 "reason": self.jplan.reason, "cost": round(self.jplan.cost, 3), "pattern": self.jplan.pattern,
                 "fans": self.jplan.fans, "flips_24h": len(self.jflips), "error": self.jerror},
             "learned": {"loaded": self.learned is not None, "used": self.learned_used, "error": self.learned_error,
-                        "meta": getattr(self.learned, "meta", None), "observer": self.lobs.debug()},
+                        "meta": getattr(self.learned, "meta", None), "observer": self.lobs.debug(),
+                        "previous": (getattr(self.learned_prev, "meta", None) or {}).get("exported"),
+                        "monitor": {r: [round(a, 2), round(b, 2)] for r, (a, b) in self.monitor.items()},
+                        "rollbacks": self.rollbacks},
             "observer": self.observer.to_state(),
             "ml": {"corrector": self.corrector is not None, "rows_waiting": len(self.ml_rows),
                    "enabled": {k: v for k, v in (self.corrector.enabled.items() if self.corrector else [])}},

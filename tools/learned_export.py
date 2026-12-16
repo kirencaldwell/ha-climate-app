@@ -35,6 +35,12 @@ def main():
          # the hybrid's trees only correct its linear part: under another name, so a learned.py from before it refuses the file
          ("room_trees" if M.get("linear") else "room_models"): [trees_of(m) for m in M["room_models"]],
          "meta": {"exported": time.strftime("%Y-%m-%dT%H:%M:%S"), **M.get("meta", {})}}
+    if "--gate" in sys.argv:   # the nightly gate's verdict (tools/nightly_gate.py): the Green loads only a passed model
+        g = json.load(open(sys.argv[sys.argv.index("--gate") + 1]))
+        cand = (g.get("board") or {}).get("candidate") or {}
+        d["meta"]["gate"] = {"pass": bool(g.get("pass")), "at": g.get("at"), "since": g.get("since"), "fails": g.get("fails", [])[:10],
+                             "notes": g.get("notes", [])[:5],
+                             "bias_120": {r: round(v["120"]["bias"], 3) for r, v in cand.items() if "120" in v and v["120"]["n"] >= 12}}
     if M.get("leak"):
         d["leak"] = True   # the room models also read the shared-compressor leak (learned.py adds it when this is set)
     if M.get("wx"):   # the 6 h history window and the plan's weather (learned_house.wx_feats; learned.py builds the same live)
@@ -71,7 +77,9 @@ def main():
         raw = open(dst, "rb").read()
         if len(raw) > 12_000_000:
             raise SystemExit("model file is over 12 MB: refusing")
-        subprocess.run(ha_sync.SSH + [f"cat > {dest}.tmp && mv {dest}.tmp {dest}"], input=raw, check=True, timeout=180)
+        # the one it replaces is kept as .prev (a manual rollback is one mv away)
+        subprocess.run(ha_sync.SSH + [f"cat > {dest}.tmp && {{ [ -f {dest} ] && cp -p {dest} {dest}.prev || true; }} && mv {dest}.tmp {dest}"],
+                       input=raw, check=True, timeout=180)
         print(f"pushed {len(raw) / 1024:.0f} KiB to the Green; it loads it within 5 minutes")
 
 

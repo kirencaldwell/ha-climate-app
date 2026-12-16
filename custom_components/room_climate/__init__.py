@@ -117,6 +117,7 @@ class Manager:
         self._run_start: dict = {}  # unit id -> when its current run started
         self._stop_at: dict = {}  # unit id -> when its compressor last stopped (the cycling guard's minimum off time)
         self._starts: dict = {}  # unit id -> deque of its compressor start times in the last hour (the start cap)
+        self.explore: dict = {}  # unit id -> the exploration nudge (F) in its current command (core.dither_offset)
         self.guard_held: dict = {}  # unit id -> why the cycling guard last changed its command, and when
         self._coast: dict = {}  # unit id -> {"until", "room"}: its rooms coasting on the run that just ended
         self.drives: dict[str, core.DriveState] = {}  # unit id -> its outer loop (core.drive)
@@ -253,7 +254,15 @@ class Manager:
                 self._learned_mtime = None
             return
         self._learned_mtime = mt
-        self.shadow.learned = lm
+        gate = (lm.meta or {}).get("gate")
+        if core.settings_from(self.data.get("settings")).learned_require_gate and not (isinstance(gate, dict) and gate.get("pass")):
+            _LOGGER.warning("not loading %s (exported %s): the nightly gate didn't pass it; keeping %s", LEARNED_FILE,
+                            lm.meta.get("exported"), "the current model" if self.shadow.learned is not None else "the thermal model")
+            return
+        if any(rb.get("from") == lm.meta.get("exported") for rb in self.shadow.rollbacks):
+            _LOGGER.warning("not loading %s (exported %s): the drift monitor rolled it back", LEARNED_FILE, lm.meta.get("exported"))
+            return
+        self.shadow.set_learned(lm)
         _LOGGER.info("learned house model loaded (%s)", lm.meta.get("exported"))
 
     async def async_check_ml_external(self, _now=None):
@@ -1010,6 +1019,7 @@ class Manager:
                 # Keep setpoints steady (inverter efficiency): small or too-frequent changes hold the previous one.
                 cmd, changed = core.stabilize(c, sent.get(u.id), now, settings)
             if ctl == MODEL and not (exp_cmds and u.id in exp_cmds) and u.id not in defrosting:
+                cmd = self._nudge(u, cmd, rooms, readings, now, settings)
                 cmd = self._guard(u, cmd, rooms, readings, busy, now, settings)
             if changed and cmd.setpoint is not None:
                 sent[u.id] = (cmd, now)
@@ -1027,6 +1037,17 @@ class Manager:
         self._publish(now, rooms)
         await self._shadow_tick(now, rooms, units, readings, settings)
         await self._log(now, rooms, units, predicted, info)
+
+    def _nudge(self, u, cmd, rooms, readings, now, settings):
+        """The exploration nudge (core.dither_offset; off unless explore_dither_f is set): a small setpoint offset, fixed per
+        block and logged, so the nightly training sees what a command does independently of the house's state."""
+        off = core.dither_offset(u.id, now, settings) if cmd.mode in ("heat", "cool") and cmd.setpoint is not None else 0.0
+        if off and core.dither_allowed(u.id, rooms, {k: v[0] for k, v in readings.items()}, now, settings):
+            self.explore[u.id] = off
+            sp = core.to_grid(max(u.min_setpoint, min(u.max_setpoint, cmd.setpoint + off)))
+            return dataclasses.replace(cmd, setpoint=sp, reason=f"{cmd.reason} [nudge {off:+.1f} F]")
+        self.explore.pop(u.id, None)
+        return cmd
 
     def _guard(self, u, cmd, rooms, readings, busy, now, settings):
         """The cycling guard (core.cycle_guard) on a model-run unit's command: minimum run and off times and a start
@@ -1097,11 +1118,15 @@ class Manager:
             fixed = {u.id: (actual[u.id]["mode"], actual[u.id]["setpoint"]) for u in units
                      if self.control(u.id) == THERMOSTAT and u.id in actual}
             self._shadow_busy = True
+            n_rb = len(self.shadow.rollbacks)
             try:
                 await self.hass.async_add_executor_job(self.shadow.run, now, rooms, units, temps, actual, outdoor_ahead,
                                                        sun_at, settings, ignore, fixed, dict(self.drives))
             finally:
                 self._shadow_busy = False
+            if len(self.shadow.rollbacks) > n_rb:
+                rb = self.shadow.rollbacks[-1]
+                _LOGGER.warning("learned model rolled back (%s): %s -> %s", rb["why"], rb["from"], rb["to"])
 
     def model_debug(self) -> dict:
         """Everything the card's Model page shows."""
@@ -1201,6 +1226,8 @@ class Manager:
             st = self.hass.states.get(eid)
             if st is not None and st.state not in BAD_STATES:
                 row["extra"][eid] = num(st.state) if num(st.state) is not None else st.state
+        if self.explore:
+            row["explore"] = {u: round(v, 2) for u, v in self.explore.items()}  # the nudges in force (interventional rows)
         row["mpc"] = self.shadow.log_fields()  # what the model-based controller would do
         ops = {o["id"]: OPENING_LEVELS[o["kind"]][o["state"]] for o in self.data.get("openings", [])
                if o.get("state") in OPENING_LEVELS[o["kind"]]}  # not the ones whose state hasn't been set yet

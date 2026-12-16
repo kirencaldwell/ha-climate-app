@@ -158,39 +158,85 @@ def starts_ok(starts, min_starts=4, share=0.6):
 
 
 def learned_nightly(force=False):
-    """The learned house model the planner predicts with (learned.py): scored on the last 7 days held out, then trained on
-    everything, exported to pure-Python JSON and pushed, if the held-out 2 h rollouts beat "nothing changes" at every horizon and
-    it predicts what the heaters do (starts_ok)."""
+    """The learned house model the planner predicts with (learned.py), promoted only through the nightly gate
+    (tools/nightly_gate.py):
+
+    1. Fetch the live model (the champion) and the room config from the Green.
+    2. Train a candidate on the log up to the champion's training end (at least 1 day and at most 3 days before the log
+       ends), so both are scored on the same hours neither has seen.
+    3. The gate: scoreboard per room (vs champion, nothing-changes, the thermal model), what-if signs, closed-loop replay of
+       last night. Plus the old check that it knows what the heaters do (starts_ok).
+    4. Only if all pass: train on everything, stamp the verdict into the file (the Green loads only a passed model) and
+       push; the Green keeps the file it replaces as .prev. --push-force skips the verdict (stamped as forced)."""
     import subprocess
+    from datetime import timedelta
     py, data = sys.executable, os.path.join(MIRROR, "room_climate_data")
     common = [os.path.join(HERE, "learned_house.py"), "--data", data, "--trees", "60", "--lr", "0.2", "--leak", "--wx"]
     out = {}
     try:
-        rep = os.path.join(WORK, "learned_report.json")
-        subprocess.run([py] + common + ["--test-days", "7", "--report", rep], check=True, capture_output=True, text=True, timeout=3600)
-        full = json.load(open(rep)); sc = full["rmse_F"]
-        out["starts"] = full.get("starts"); s_ok, s_bad = starts_ok(full.get("starts"))
-        out["held_out"] = sc
-        ok = all(v["learned"] == v["learned"] and v["learned"] < v["nothing"] for v in sc.values())
-        print("learned house model, held out 7 days: " + ", ".join(f"{h} min {v['learned']:.2f} (nothing {v['nothing']:.2f})"
-                                                                  for h, v in sc.items()), flush=True)
-        if not (ok or force):
-            out["push"] = "not pushed: it does not beat nothing-changes at every horizon"
-            print(out["push"], flush=True)
-            return out
-        if not (s_ok or force):
-            out["push"] = f"not pushed: it underrates the heating ({s_bad})"
+        champ, cfgp = os.path.join(WORK, "champion.json"), os.path.join(WORK, "room_climate_config.json")
+        r = subprocess.run(ha_sync.SSH + ["cat /config/room_climate_learned.json"], capture_output=True, timeout=180)
+        have_champ = r.returncode == 0 and r.stdout.startswith(b"{")
+        if have_champ:
+            open(champ, "wb").write(r.stdout)
+        r = subprocess.run(ha_sync.SSH + ["cat /config/.storage/room_climate"], capture_output=True, timeout=60, check=True)
+        open(cfgp, "wb").write(r.stdout)
+        days = sorted(glob.glob(os.path.join(data, "*.jsonl*")))
+        last = None
+        for x in reversed(read_logs_tail(days[-1])):
+            last = datetime.fromisoformat(x["t"]); break
+        cm = (json.load(open(champ)).get("meta") or {}).get("trained_until") if have_champ else None
+        cut = datetime.fromisoformat(cm) if cm else last - timedelta(days=2)
+        cut = min(max(cut, last - timedelta(days=3)), last - timedelta(days=1))
+        out["since"] = cut.isoformat()
+        rep, epk, ejs = (os.path.join(WORK, n) for n in ("learned_report.json", "learned_eval.pkl", "learned_eval.json"))
+        subprocess.run([py] + common + ["--cut-at", cut.isoformat(), "--report", rep, "--save", epk], check=True,
+                       capture_output=True, text=True, timeout=5400)
+        subprocess.run([py, os.path.join(HERE, "learned_export.py"), epk, ejs], check=True, capture_output=True, text=True, timeout=600)
+        full = json.load(open(rep))
+        out["held_out"] = full["rmse_F"]; out["starts"] = full.get("starts")
+        s_ok, s_bad = starts_ok(full.get("starts"))
+        gate = os.path.join(WORK, "gate.json")
+        cmd = [py, os.path.join(HERE, "nightly_gate.py"), "--candidate", ejs, "--data", data, "--config", cfgp, "--since", cut.isoformat(),
+               "--model", os.path.join(MIRROR, "room_climate_model.json"), "--out", gate] + (["--champion", champ] if have_champ else [])
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5400)
+        print(r.stdout.strip()[-3000:], flush=True)
+        g = json.load(open(gate))
+        if not s_ok:
+            g["pass"] = False; g.setdefault("fails", []).append(f"underrates the heating ({s_bad})")
+        if force and not g["pass"]:
+            g["notes"] = g.get("notes", []) + ["forced by the owner (--push-force) despite: " + "; ".join(g.get("fails", []))]
+            g["pass"] = True
+        json.dump(g, open(gate, "w"), indent=1, default=str)
+        out["gate"] = {"pass": g["pass"], "fails": g.get("fails"), "notes": g.get("notes"), "signs": {k: g["signs"].get(k) for k in ("checks", "violations")},
+                       "replay": {k: {q: v.get(q) for q in ("comfort_rms_F", "starts_total", "unserved_p10_h")} for k, v in (g.get("replay") or {}).items()
+                                  if isinstance(v, dict)}}
+        if not g["pass"]:
+            out["push"] = "not pushed: the gate failed it: " + "; ".join(g.get("fails", []))
             print(out["push"], flush=True)
             return out
         pk, js = os.path.join(WORK, "learned.pkl"), os.path.join(WORK, "room_climate_learned.json")
-        subprocess.run([py] + common + ["--test-days", "0", "--save", pk], check=True, capture_output=True, text=True, timeout=3600)
-        r = subprocess.run([py, os.path.join(HERE, "learned_export.py"), pk, js, "--push"], capture_output=True, text=True, timeout=600)
+        subprocess.run([py] + common + ["--test-days", "0", "--save", pk], check=True, capture_output=True, text=True, timeout=5400)
+        r = subprocess.run([py, os.path.join(HERE, "learned_export.py"), pk, js, "--gate", gate, "--push"], capture_output=True, text=True, timeout=600)
         out["push"] = (r.stdout + r.stderr).strip()[-400:]
         print("learned push:", out["push"], flush=True)
     except Exception as e:  # noqa: BLE001 - never stop the rest of the nightly job
         out["error"] = f"{type(e).__name__}: {e}"
         print("learned house model failed:", out["error"], flush=True)
     return out
+
+
+def read_logs_tail(path, n=50):
+    """The last rows of one day's log (the newest timestamp)."""
+    raw = gzip.open(path, "rt").read() if path.endswith(".gz") else open(path).read()
+    rows = []
+    for x in raw.splitlines()[-n:]:
+        if x.startswith("{"):
+            try:
+                rows.append(json.loads(x))
+            except ValueError:
+                pass
+    return rows
 
 
 def main():

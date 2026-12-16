@@ -83,6 +83,13 @@ class Settings:
     opening_conf_floor: float = 0.5
     opening_conf_fresh: float = 0.95
     opening_conf_tau_h: float = 24.0
+    explore_dither_f: float = 0.0  # small logged setpoint nudge on model-run units (0: off; the owner sets its size)
+    explore_block_min: int = 45  # each nudge holds this long
+    explore_max_err_f: float = 1.0  # only while every room the unit serves is within this of its target
+    explore_skip_rooms: str = "bedroom_3"  # comma-separated: never nudge a unit serving these rooms
+    explore_seed: int = 1  # the nudges are a fixed function of (seed, unit, block): reproducible from the log
+    learned_require_gate: bool = True  # load a learned model only if the mini PC's nightly gate passed it (meta.gate.pass)
+    learned_rollback: bool = True  # live drift monitor: a learned model whose 2 h errors drift is swapped for the previous one, then physics
     observer_on: bool = False  # the planner's feedback (observer.py): per-room drift and per-unit gain corrections learned online
     #                            (offset-free MPC); 2026-10-29 simulator: joint planner discomfort 32.8 -> 25.8
     experiment_auto_offsets: str = "0,3,-3"  # the auto-mode experiment's setpoints, F from each unit's room target, one block each
@@ -983,3 +990,29 @@ def cycle_guard(cmd: "Command", prev: "Optional[Command]", running: bool, run_s:
         if harder:  # pushing it could start it: keep the setpoint it is resting at
             return replace(cmd, setpoint=prev.setpoint, raw=prev.setpoint, reason=f"{cmd.reason} [held: {why}]"), why
     return cmd, None
+
+
+def dither_offset(uid: str, now: datetime, settings: "Settings") -> float:
+    """The exploration nudge for a unit now: -a, 0 or +a F (a = explore_dither_f), fixed for each explore_block_min block and
+    drawn from (seed, unit, block) so the log can reconstruct it. Independent of the house's state: what makes it usable
+    to learn what a unit's command does from the planner's own data."""
+    a = getattr(settings, "explore_dither_f", 0.0) or 0.0
+    if a <= 0:
+        return 0.0
+    import hashlib
+    block = int(now.timestamp() // (60 * max(1, settings.explore_block_min)))
+    h = int(hashlib.sha256(f"{settings.explore_seed}:{uid}:{block}".encode()).hexdigest()[:8], 16)
+    return (-a, 0.0, a)[h % 3]
+
+
+def dither_allowed(uid: str, rooms: list, readings: dict, now: datetime, settings: "Settings") -> bool:
+    """Nudge only while every room the unit serves is near its target and none is on the skip list."""
+    skip = {x.strip() for x in (settings.explore_skip_rooms or "").split(",") if x.strip()}
+    mine = [r for r in rooms if r.unit == uid]
+    if not mine or any(r.id in skip for r in mine):
+        return False
+    for r in mine:
+        t = readings.get(r.id)
+        if t is None or abs(t - target_temp(r, now)) > settings.explore_max_err_f:
+            return False
+    return True
