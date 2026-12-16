@@ -30,7 +30,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import TemperatureConverter
 
-from . import core, datalog, experiment, fit, learned, mlmodel, moisture, mpc, openings
+from . import core, datalog, experiment, fit, learned, mlmodel, moisture, mpc, openings, residual
 from . import model as hm
 
 DOMAIN = "room_climate"
@@ -60,6 +60,7 @@ MODEL_FILE = "room_climate_model.json"  # the fitted thermal model (model.py), r
 FIT_HISTORY_FILE = "room_climate_model_fits.jsonl"  # one line per fit: when, data span, how well it predicts
 ML_ROWS_FILE = "room_climate_ml_rows.jsonl"  # the ML correction's training rows (mlmodel.py), one per completed prediction
 ML_FILE = "room_climate_ml.json"  # the daily-trained ML correction (ridge, trained here)
+RESIDUAL_FILE = "room_climate_residual.json"  # the learned residual on the thermal model (residual.py), from the mini PC
 LEARNED_FILE = "room_climate_learned.json"  # the learned house model (learned.py), trained and copied in by the mini PC each night
 ML_EXTERNAL_FILE = "room_climate_ml_external.json"  # a better one trained elsewhere (the Mac: ridge + trees blend); wins if present
 ML_KEEP_DAYS = 14
@@ -205,6 +206,7 @@ class Manager:
             _LOGGER.warning("couldn't restore the model's accuracy scores: %s", e)
         await self._load_ml()
         await self._load_learned()
+        await self._load_residual()
 
     async def _load_ml(self):
         """The ML correction to use: one trained elsewhere (ML_EXTERNAL_FILE) if there is one, else the one trained here last
@@ -265,8 +267,37 @@ class Manager:
         self.shadow.set_learned(lm)
         _LOGGER.info("learned house model loaded (%s)", lm.meta.get("exported"))
 
+    async def _load_residual(self):
+        """The learned residual (residual.py). No file or a bad one: none (the thermal model alone)."""
+        path = self.hass.config.path(RESIDUAL_FILE)
+
+        def read():
+            return os.path.getmtime(path), residual.Residual(json.loads(pathlib.Path(path).read_text()))
+        try:
+            mt, rm = await self.hass.async_add_executor_job(read)
+        except FileNotFoundError:
+            self._residual_mtime = None
+            return
+        except Exception as e:  # noqa: BLE001 - keep what we had
+            _LOGGER.warning("couldn't load %s: %s", RESIDUAL_FILE, e)
+            try:
+                self._residual_mtime = os.path.getmtime(path)
+            except OSError:
+                self._residual_mtime = None
+            return
+        self._residual_mtime = mt
+        self.shadow.residual = rm
+        _LOGGER.info("learned residual loaded (%s)", rm.meta.get("exported"))
+
     async def async_check_ml_external(self, _now=None):
         """Load a newly trained external ML correction without anyone asking (the mini PC copies the file in each morning)."""
+        try:
+            r_mtime = await self.hass.async_add_executor_job(lambda: os.path.getmtime(self.hass.config.path(RESIDUAL_FILE)))
+        except OSError:
+            r_mtime = None
+        if r_mtime is not None and r_mtime != getattr(self, "_residual_mtime", None):
+            _LOGGER.info("a new %s appeared: loading it", RESIDUAL_FILE)
+            await self._load_residual()
         try:
             lm_mtime = await self.hass.async_add_executor_job(lambda: os.path.getmtime(self.hass.config.path(LEARNED_FILE)))
         except OSError:

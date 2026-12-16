@@ -110,6 +110,9 @@ class ShadowPlanner:
         # The learned model's history window (learned.py wx): one entry a minute for WX_KEEP, per unit the command (mode
         # index, setpoint, fan auto), heating/cooling 1/0, input power (W) and compressor speed (Hz); outdoor; the sun h/e/s/w.
         self.wxlog: deque = deque()
+        self.residual = None           # residual.Residual: the learned residual on the thermal model, when its file is loaded
+        self.residual_on = False       # settings.residual_mode == "on" (the planner's physics rollouts get its drift)
+        self.residual_now: dict = {}   # room -> F/h it adds now (shown whatever the mode)
         self.learned_prev = None       # the model before the current one: what a rollback goes back to
         self.monitor: dict = {}        # room -> [CUSUM up, CUSUM down] on the current model's 2 h errors (lobs scores)
         self.monitor_seen = None       # time of the last score the monitor has taken in
@@ -162,6 +165,11 @@ class ShadowPlanner:
     def corrections(self) -> dict:
         """The observer's corrections with the registers' effect folded into `effect_scale` (room -> {unit: multiplier})."""
         c = dict(self.observer.corrections())
+        if self.residual_on and self.residual_now:
+            off = dict(c.get("offsets") or {})
+            for r, v in self.residual_now.items():
+                off[r] = off.get(r, 0.0) + v
+            c["offsets"] = off
         if not getattr(self, "openings", None) or self.model is None:
             return c
         mult = openings.register_multipliers(self.openings, self.room_unit, self.model.rooms, now=getattr(self, "open_now", None),
@@ -640,6 +648,15 @@ class ShadowPlanner:
         if self.model is None or not (self.next_plan is None or now >= self.next_plan):
             return
         self.next_plan = now + self.plan_every
+        mode_r = getattr(settings, "residual_mode", "shadow")
+        self.residual_on = mode_r == "on" and self.residual is not None
+        if self.residual is not None and mode_r != "off":
+            try:
+                self.residual_now = self.residual.offsets(now, temps, self.readings, outdoor, sun_at)
+            except Exception:  # noqa: BLE001 - never stop a plan for it
+                self.residual_now = {}
+        else:
+            self.residual_now = {}
         try:
             self._plan(now, rooms, units, temps, actual, outdoor, sun_at, settings, ignore, fixed or {}, drives or {},
                        decide=settings.model_planner != "joint")
@@ -971,6 +988,9 @@ class ShadowPlanner:
             "learned": {"loaded": self.learned is not None, "used": self.learned_used, "error": self.learned_error,
                         "meta": getattr(self.learned, "meta", None), "observer": self.lobs.debug(),
                         "previous": (getattr(self.learned_prev, "meta", None) or {}).get("exported"),
+                        "residual": {"loaded": self.residual is not None, "used": self.residual_on,
+                                     "meta": getattr(self.residual, "meta", None),
+                                     "f_per_h": {r: round(v, 3) for r, v in self.residual_now.items()}},
                         "monitor": {r: [round(a, 2), round(b, 2)] for r, (a, b) in self.monitor.items()},
                         "rollbacks": self.rollbacks},
             "observer": self.observer.to_state(),

@@ -226,6 +226,29 @@ def learned_nightly(force=False):
     return out
 
 
+def residual_nightly():
+    """The learned residual on the thermal model (residual.py): trained on all but the last 2 days, scored on them, pushed.
+    It only reaches the planner if the owner sets residual_mode "on" (default "shadow": computed and shown)."""
+    import subprocess
+    py, data = sys.executable, os.path.join(MIRROR, "room_climate_data")
+    rep, js = os.path.join(WORK, "residual_report.json"), os.path.join(WORK, "room_climate_residual.json")
+    out = {}
+    try:
+        subprocess.run([py, os.path.join(HERE, "residual_house.py"), "--data", data, "--model", os.path.join(MIRROR, "room_climate_model.json"),
+                        "--save", js, "--report", rep], check=True, capture_output=True, text=True, timeout=3600)
+        r = json.load(open(rep))
+        out["house"] = r.get("house"); out["kept"] = [k for k, v in r["rooms"].items() if v.get("kept")]
+        raw = open(js, "rb").read()
+        dest = "/config/room_climate_residual.json"
+        subprocess.run(ha_sync.SSH + [f"cat > {dest}.tmp && mv {dest}.tmp {dest}"], input=raw, check=True, timeout=120)
+        out["push"] = "pushed"
+        print(f"residual: physics {r['house']['physics']}, + residual {r['house']['with_residual']}; kept {out['kept']}; pushed", flush=True)
+    except Exception as e:  # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {e}"
+        print("residual failed:", out["error"], flush=True)
+    return out
+
+
 def read_logs_tail(path, n=50):
     """The last rows of one day's log (the newest timestamp)."""
     raw = gzip.open(path, "rt").read() if path.endswith(".gz") else open(path).read()
@@ -325,6 +348,7 @@ def main():
             print("not pushed: the walk-forward does not show it clearly better", flush=True)
     if a.push or a.push_force:
         report["learned"] = learned_nightly(a.push_force)
+        report["residual"] = residual_nightly()
     json.dump(report, open(os.path.join(WORK, "report.json"), "w"), indent=1)
     with open(os.path.join(WORK, "history.jsonl"), "a") as f:
         f.write(json.dumps({k: report[k] for k in ("at", "rows_rebuilt", "rows_live", "walk_forward")}) + "\n")

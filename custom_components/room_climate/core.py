@@ -88,6 +88,7 @@ class Settings:
     explore_max_err_f: float = 1.0  # only while every room the unit serves is within this of its target
     explore_skip_rooms: str = "bedroom_3"  # comma-separated: never nudge a unit serving these rooms
     explore_seed: int = 1  # the nudges are a fixed function of (seed, unit, block): reproducible from the log
+    residual_mode: str = "shadow"  # the learned residual on the thermal model: "off" | "shadow" (computed, shown) | "on" (planner uses it)
     learned_require_gate: bool = True  # load a learned model only if the mini PC's nightly gate passed it (meta.gate.pass)
     learned_rollback: bool = True  # live drift monitor: a learned model whose 2 h errors drift is swapped for the previous one, then physics
     observer_on: bool = False  # the planner's feedback (observer.py): per-room drift and per-unit gain corrections learned online
