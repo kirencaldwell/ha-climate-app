@@ -207,7 +207,7 @@ class JointPlanner:
                 plan15 += [row] * k15
             runs = []
             pr = lm.rollout(ls["T0"], ls["T15"], ls["T30"], ls["past_runs"], ls["since"], ls["running"], ls["minute"],
-                            plan15, lout, lsun, steps=len(plan15), runs=runs)
+                            plan15, lout, lsun, steps=len(plan15), runs=runs, wx=ls.get("wx"))
             names = lm.names
             ki = {r.id: names.index(r.id) for r in scored}
             for r in scored:

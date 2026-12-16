@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 try:
     from . import core
     from . import joint
+    from . import learned_observer
     from . import mlmodel
     from . import model as hm
     from . import observer
@@ -28,6 +29,7 @@ try:
 except ImportError:  # offline
     import core  # type: ignore
     import joint  # type: ignore
+    import learned_observer  # type: ignore
     import mlmodel  # type: ignore
     import model as hm  # type: ignore
     import observer  # type: ignore
@@ -35,6 +37,9 @@ except ImportError:  # offline
     import optimizer  # type: ignore
 
 HORIZONS_MIN = (30, 60, 120)
+WX_KEEP = timedelta(minutes=375)   # the learned model's history window (6 h) plus slack
+SUNK = ("h", "e", "s", "w")
+LMODES = ("heat", "cool", "dry", "fan_only", "off")   # learned.MODES
 READY_TOL_F = 0.2   # F a room's score may trail 'nothing changes' by and still count as beating it (noise: sensors
 #                     read to 0.1 F, and a room that hardly moves is hard to beat); absolute, so it can't excuse a room that moves
 
@@ -100,6 +105,10 @@ class ShadowPlanner:
         self.learned_error: str = None   # why the last plan fell back to physics (None: it used the learned model, or none is loaded)
         self.learned_used: bool = False  # whether the last joint plan was made with the learned model
         self.runlog: dict = {}           # unit id -> deque[(t, 1/0)]: running, one per minute, last 75 min (its inputs)
+        # The learned model's history window (learned.py wx): one entry a minute for WX_KEEP, per unit the command (mode
+        # index, setpoint, fan auto), heating/cooling 1/0, input power (W) and compressor speed (Hz); outdoor; the sun h/e/s/w.
+        self.wxlog: deque = deque()
+        self.lobs = learned_observer.LearnedObserver()   # the learned model's observer, in shadow (scores itself, never plans)
         self.run_changed: dict = {}      # unit id -> when it last started or stopped
         self.lagged: dict = {}  # unit id -> effective output now (model.step), followed from what the units really do
         self.masses: dict = {}  # room id -> its mass temperature now (rooms with a mass state), followed from readings
@@ -222,7 +231,72 @@ class ShadowPlanner:
                                        + (f" (its reported state is only ~{100 * sure:.0f}% sure: check it)" if sure < 0.7 else "")}
         return out
 
-    def learned_state(self, now: datetime, temps: dict, actual: dict) -> dict:
+    def _wx_entry_at(self, t: datetime):
+        """The history entry at or just after t (within 3 min), None if the log doesn't reach it."""
+        for e in self.wxlog:
+            if e["t"] >= t:
+                return e if (e["t"] - t).total_seconds() <= 180 else None
+        return None
+
+    def learned_plan_from(self, t: datetime, blocks: int):
+        """The learned plan of the commands really sent from t: per 15-min block, per unit (mode index, setpoint, fan auto), each
+        block's command as it stood 2 min in (as training reads it). None until the last block has started."""
+        lm = self.learned
+        if lm is None:
+            return None
+        rows = []
+        for b in range(blocks):
+            e = self._wx_entry_at(t + timedelta(minutes=15 * b + 2))
+            if e is None:
+                return None
+            rows.append([(e[u][0], e[u][1], e[u][2]) if u in e else (4, None, 1.0) for u in lm.units])
+        return rows
+
+    def _learned_wx(self, now: datetime, T0: list, outdoor, sun_at) -> dict:
+        """The learned model's wx inputs now (learned.LearnedHouse.wx_x): temperatures at each lag, the hourly history, the plan
+        window's outdoor and sun per 15-min block."""
+        lm = self.learned
+        nr = len(lm.rooms)
+
+        def back(d, minutes):  # the reading at (or just before) minutes ago; None if the buffer doesn't reach back that far
+            if not d:
+                return None
+            target = now - timedelta(minutes=minutes)
+            val = None
+            for t, v in d:
+                if t > target:
+                    break
+                val = v if target - t <= timedelta(minutes=10) else None
+            return val
+        lags = {}
+        for g in sorted(set(lm.wx["lags"]) | {60, 180}):
+            row = [back(self.readings.get(r), g) for r in lm.rooms] + [back(self.inlets.get(u), g) for u in lm.units]
+            lags[str(g)] = [None if v is None else float(v) for v in row]
+        hours = []
+        for q in range(lm.wx["hours"]):
+            lo, hi = now - timedelta(minutes=60 * (q + 1)), now - timedelta(minutes=60 * q)
+            es = [e for e in self.wxlog if lo < e["t"] <= hi]
+            mean = lambda xs: (sum(xs) / len(xs)) if xs else None
+            h = {k: [] for k in ("heat", "cool", "power", "freq")}
+            for u in lm.units:
+                us = [e[u] for e in es if u in e]
+                h["heat"].append(mean([x[3] for x in us])); h["cool"].append(mean([x[4] for x in us]))
+                h["power"].append(mean([x[5] for x in us if x[5] is not None]))
+                h["freq"].append(mean([x[6] for x in us if x[6] is not None]))
+            h["out"] = mean([e["out"] for e in es if e["out"] is not None])
+            h["sun"] = [mean([e["sun"][k] for e in es]) for k in range(len(SUNK))]
+            hours.append(h)
+        plan = []
+        for b in range(lm.nb):
+            pts = [now + timedelta(minutes=15 * b + m) for m in (2.5, 7.5, 12.5)]
+            outs = [outdoor(t) if callable(outdoor) else outdoor for t in pts]
+            outs = [float(o) for o in outs if o is not None]
+            suns = [sun_at(t) if sun_at is not None else {} for t in pts]
+            plan.append({"out": sum(outs) / len(outs) if outs else None,
+                         "sun": [sum(float(sv.get(k, 0.0)) for sv in suns) / len(suns) for k in SUNK]})
+        return {"lags": lags, "hours": hours, "plan": plan}
+
+    def learned_state(self, now: datetime, temps: dict, actual: dict, outdoor=None, sun_at=None) -> dict:
         """The learned model's inputs now: every temperature now, 15 and 30 min ago (rooms, then the units' own readings, in
         its order), each unit's run fraction in the last four 15-min blocks, minutes since it last started or stopped, and
         whether it runs. A missing room is NaN; a missing past reading is the current one (no trend)."""
@@ -269,8 +343,17 @@ class ShadowPlanner:
             ch = self.run_changed.get(u)
             since.append(240.0 if ch is None else min(240.0, (now - ch).total_seconds() / 60))
         running = [1.0 if (actual.get(u) or {}).get("running") else 0.0 for u in lm.units]
-        return {"T0": T0, "T15": T15, "T30": T30, "past_runs": past, "since": since, "running": running,
-                "minute": now.hour * 60 + now.minute + now.second / 60}
+        st = {"T0": T0, "T15": T15, "T30": T30, "past_runs": past, "since": since, "running": running,
+              "minute": now.hour * 60 + now.minute + now.second / 60}
+        if outdoor is not None or sun_at is not None:
+            wx = self._learned_wx(now, T0, outdoor, sun_at)
+            st["outdoor"] = [p["out"] if p["out"] is not None else room_mean for p in wx["plan"]]
+            st["sun"] = [1000.0 * p["sun"][0] for p in wx["plan"]]
+            if lm.wx is not None:
+                st["wx"] = wx
+        elif lm.wx is not None:
+            raise ValueError("this learned model needs the weather and the history window")
+        return st
 
     def set_correct(self, on: bool):
         """Switch the observer's feedback on or off (a setting, so it can be tried and reverted without a restart)."""
@@ -300,7 +383,7 @@ class ShadowPlanner:
                 d = self.inlets.setdefault(uid, deque())
                 if not d or (now - d[-1][0]).total_seconds() >= 55:
                     d.append((now, a["temp"]))
-                while d and now - d[0][0] > timedelta(minutes=45):
+                while d and now - d[0][0] > WX_KEEP:   # the learned model's history window reads the units' own readings too
                     d.popleft()
         for uid, a in (actual or {}).items():
             on = 1.0 if a.get("running") else 0.0
@@ -311,6 +394,17 @@ class ShadowPlanner:
                 d.append((now, on))
             while d and now - d[0][0] > timedelta(minutes=75):
                 d.popleft()
+        if actual is not None and (not self.wxlog or (now - self.wxlog[-1]["t"]).total_seconds() >= 55):
+            sv = sun if isinstance(sun, dict) else {"h": float(sun or 0.0)}
+            e = {"t": now, "out": outdoor if isinstance(outdoor, (int, float)) else None, "sun": [sv.get(k, 0.0) for k in SUNK]}
+            for uid, a in actual.items():
+                md = a.get("mode")
+                run = bool(a.get("running"))
+                e[uid] = (LMODES.index(md) if md in LMODES else -1, a.get("setpoint"), 0.0 if a.get("fan") not in (None, "auto") else 1.0,
+                          1.0 if run and md == "heat" else 0.0, 1.0 if run and md in ("cool", "dry") else 0.0, a.get("power"), a.get("freq"))
+            self.wxlog.append(e)
+            while self.wxlog and now - self.wxlog[0]["t"] > WX_KEEP:
+                self.wxlog.popleft()
         if self.model is None or actual is None:
             return
         try:
@@ -516,6 +610,12 @@ class ShadowPlanner:
                 self.jerror = None
             except Exception as e:
                 self.jerror = f"{type(e).__name__}: {e}"
+        if self.learned is not None:   # the learned model's observer, in shadow: it learns and scores itself, plans never see it
+            try:
+                ls = self.learned_state(now, temps, actual, outdoor, sun_at)
+                self.lobs.tick(now, self.learned, ls, self.learned_plan_from, {r: temps.get(r) for r in self.learned.rooms})
+            except Exception as e:  # noqa: BLE001
+                self.lobs.error = f"{type(e).__name__}: {e}"
 
     def _joint_plan(self, now, rooms, units, temps, actual, outdoor, sun_at, settings, ignore, fixed, live=False):
         """What the joint planner would do now, with its own house mode. Shadow: never sent anywhere. `live`
@@ -533,7 +633,7 @@ class ShadowPlanner:
         if getattr(settings, "model_predictor", "learned") == "learned" and self.learned is not None:
             prev = self.joint.prev
             try:
-                lst = self.learned_state(now, temps, actual)
+                lst = self.learned_state(now, temps, actual, outdoor, sun_at)
                 p = self.joint.plan(self.model, rooms, units, temps, now, self.jhouse, running, outdoor, sun_at, settings,
                                     learned=(self.learned, lst), unit_temps={u: a.get("temp") for u, a in actual.items()}, **kw)
                 self.learned_used, self.learned_error = True, None
@@ -721,6 +821,9 @@ class ShadowPlanner:
                 "points": [[iso(t), r, h, v] for t, r, h, v in self.points],
                 "readings": {r: [[iso(t), v] for t, v in d] for r, d in self.readings.items()},
                 "observer": self.observer.to_state(),
+                "learned_observer": self.lobs.to_state(),
+                "wxlog": [{**e, "t": iso(e["t"])} for e in self.wxlog],
+                "inlets": {u: [[iso(t), v] for t, v in d] for u, d in self.inlets.items()},
                 "ml_errors": [[iso(t), r, h, round(e, 3), round(p, 3)] for t, r, h, e, p in self.ml_errors]}
 
     def load_state(self, d: dict, now: datetime):
@@ -733,6 +836,11 @@ class ShadowPlanner:
         self.points = deque((p(t), r, h, v) for t, r, h, v in d.get("points", []) if p(t) >= chart_since)
         self.readings = {r: deque((p(t), v) for t, v in pts if p(t) >= keep_since) for r, pts in d.get("readings", {}).items()}
         self.observer.load_state(d.get("observer"))
+        self.lobs.load_state(d.get("learned_observer"))
+        wx_since = now - WX_KEEP
+        self.wxlog = deque({**e, "t": p(e["t"]), **{k: tuple(v) for k, v in e.items() if isinstance(v, list) and k != "sun"}}
+                           for e in d.get("wxlog", []) if p(e["t"]) >= wx_since)
+        self.inlets = {u: deque((p(t), v) for t, v in pts if p(t) >= wx_since) for u, pts in d.get("inlets", {}).items()}
         self.ml_errors = deque((p(t), r, h, e, b) for t, r, h, e, b in d.get("ml_errors", []) if p(t) >= keep_since)
 
     # --- reporting ---
@@ -812,7 +920,7 @@ class ShadowPlanner:
                 "reason": self.jplan.reason, "cost": round(self.jplan.cost, 3), "pattern": self.jplan.pattern,
                 "fans": self.jplan.fans, "flips_24h": len(self.jflips), "error": self.jerror},
             "learned": {"loaded": self.learned is not None, "used": self.learned_used, "error": self.learned_error,
-                        "meta": getattr(self.learned, "meta", None)},
+                        "meta": getattr(self.learned, "meta", None), "observer": self.lobs.debug()},
             "observer": self.observer.to_state(),
             "ml": {"corrector": self.corrector is not None, "rows_waiting": len(self.ml_rows),
                    "enabled": {k: v for k, v in (self.corrector.enabled.items() if self.corrector else [])}},

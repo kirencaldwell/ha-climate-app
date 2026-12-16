@@ -163,7 +163,7 @@ def learned_nightly(force=False):
     it predicts what the heaters do (starts_ok)."""
     import subprocess
     py, data = sys.executable, os.path.join(MIRROR, "room_climate_data")
-    common = [os.path.join(HERE, "learned_house.py"), "--data", data, "--trees", "60", "--lr", "0.2"]
+    common = [os.path.join(HERE, "learned_house.py"), "--data", data, "--trees", "60", "--lr", "0.2", "--leak", "--wx"]
     out = {}
     try:
         rep = os.path.join(WORK, "learned_report.json")

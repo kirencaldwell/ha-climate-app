@@ -35,6 +35,11 @@ def main():
          # the hybrid's trees only correct its linear part: under another name, so a learned.py from before it refuses the file
          ("room_trees" if M.get("linear") else "room_models"): [trees_of(m) for m in M["room_models"]],
          "meta": {"exported": time.strftime("%Y-%m-%dT%H:%M:%S"), **M.get("meta", {})}}
+    if M.get("leak"):
+        d["leak"] = True   # the room models also read the shared-compressor leak (learned.py adds it when this is set)
+    if M.get("wx"):   # the 6 h history window and the plan's weather (learned_house.wx_feats; learned.py builds the same live)
+        import learned_house as lh_
+        d["wx"] = {"lags": list(lh_.HIST_LAGS), "hours": lh_.HIST_HOURS, "sun": list(lh_.SUNK)}
     if M.get("linear"):
         d["linear"] = [[{"i": [int(q) for q in np.flatnonzero(np.abs(c) > 1e-9)], "c": [float(v) for v in c[np.abs(c) > 1e-9]], "b": float(b0)}
                         for c, b0 in zip(C, b)] for C, b in M["linear"]]

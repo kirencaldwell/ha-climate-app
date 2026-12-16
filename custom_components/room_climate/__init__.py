@@ -1030,9 +1030,11 @@ class Manager:
             if cur is None or cur.state in BAD_STATES:
                 continue
             sp = cur.attributes.get("temperature")
+            pw, fq = self._unit_power_freq(u.entity)
             actual[u.id] = {"mode": cur.state, "running": cur.attributes.get("hvac_action") in ("heating", "cooling"),
                             "fan": cur.attributes.get("fan_mode"), "temp": self._unit_temp(u.entity),
-                            "setpoint": None if sp is None else TemperatureConverter.convert(float(sp), disp, F)}
+                            "setpoint": None if sp is None else TemperatureConverter.convert(float(sp), disp, F),
+                            "power": pw, "freq": fq}
         outdoor = self._outdoor(settings)
         ent = self._outdoor_entity(settings)
         wx = self.hass.states.get(ent) if ent else None
@@ -1153,6 +1155,8 @@ class Manager:
                                   "cmd": cmd.mode if cmd else None, "cmd_sp": cmd.setpoint if cmd else None,
                                   "cmd_fan": cmd.fan if cmd else None,
                                   "why": cmd.reason if cmd else None}
+            pw, fq = self._unit_power_freq(u.entity)   # also in "extra"; per unit here so training needn't know the sensor names
+            row["units"][u.id].update(power=pw, freq=fq)
             extra_ids |= self._unit_sensors(u.entity)
         # Everything else the unit controllers report: signal, compressor Hz, fan stage, sub-mode, outdoor unit temp...
         for eid in sorted(extra_ids):
@@ -1189,6 +1193,21 @@ class Manager:
             await self.hass.async_add_executor_job(datalog.append, path, row, now)
         except OSError as e:
             _LOGGER.warning("long-term log write failed: %s", e)
+
+    def _unit_power_freq(self, climate_entity: str):
+        """(input power W, compressor frequency Hz) from the unit's own sensors, None where it has none (the learned model's
+        history window reads them)."""
+        out = [None, None]
+        for e in self._unit_sensors(climate_entity):
+            i = 0 if e.endswith("_input_power") else (1 if e.endswith("_compressor_frequency") else None)
+            if i is None:
+                continue
+            st = self.hass.states.get(e)
+            try:
+                out[i] = float(st.state) if st is not None and st.state not in BAD_STATES else None
+            except (TypeError, ValueError):
+                pass
+        return tuple(out)
 
     def _unit_sensors(self, climate_entity: str) -> set:
         """Sensor entities on the same device as a unit's climate entity (whatever the device calls them), plus any

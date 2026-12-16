@@ -404,3 +404,55 @@ if __name__ == "__main__":
             traceback.print_exc()
     print(f"{len(fns) - bad} passed, {bad} failed")
     sys.exit(1 if bad else 0)
+
+
+class _WxLM:
+    """Just what learned_state reads from a learned model with the history window."""
+    def __init__(self, rooms, units):
+        self.rooms, self.units, self.nb = rooms, units, 8
+        self.names = rooms + ["unit:" + u for u in units]
+        self.wx = {"lags": [15, 30, 60, 90, 120, 180, 240, 300, 360], "hours": 6, "sun": ["h", "e", "s", "w"]}
+
+
+def test_learned_history_window_is_built_from_the_live_buffers_and_survives_a_restart():
+    import json
+    truth, rooms, units, s = _house()
+    sh, sim = _shadow_run(coupled.the_house(), 7)
+    lm = _WxLM([r.id for r in rooms], [u.id for u in units])
+    sh.learned = lm
+    temps = {r.id: sim.reading(r.id) for r in rooms}
+    actual = {u.id: {"mode": sim.mode[u.id], "setpoint": sim.sp[u.id], "running": sim.running[u.id]} for u in units}
+    w = coupled.Weather(datetime.fromisoformat("2026-10-16T00:00:00-07:00"), 2, mean=52, seed=5)
+    ls = sh.learned_state(sim.now, temps, actual, w.outdoor(sim.now), w.sun)
+    wx = ls["wx"]
+    assert len(wx["hours"]) == 6 and len(wx["plan"]) == 8
+    assert all(v is not None for v in wx["lags"]["360"][:len(rooms)])          # 6 h of room readings
+    for h in wx["hours"]:                                                    # 7 h of history: every hour is there
+        assert all(v is not None and 0.0 <= v <= 1.0 for v in h["heat"] + h["cool"]) and h["out"] is not None
+    assert wx["plan"][0]["out"] == w.outdoor(sim.now) and len(ls["outdoor"]) == 8
+    # the planner never fails because of the learned observer (this fake has no rollout): the error stays in the observer
+    for m in range(35):   # its first one-step prediction comes due 15 min on, once the commands sent are logged
+        t = sim.now + timedelta(minutes=m)
+        sh.observe(t, temps, actual, w.outdoor(sim.now), w.sun(sim.now))
+        if m in (1, 17):
+            sh.next_plan = None
+            sh.run(t, rooms, units, temps, actual, w.outdoor(sim.now), w.sun, s)
+    assert sh.error is None and sh.lobs.error
+    back = mpc.ShadowPlanner()
+    t = sim.now + timedelta(minutes=34)
+    want = sh.learned_state(t, temps, actual, w.outdoor(sim.now), w.sun)["wx"]
+    back.load_state(json.loads(json.dumps(sh.to_state(), default=str)), t)
+    back.learned = lm
+    assert len(back.wxlog) == len(sh.wxlog)
+    assert back.learned_state(t, temps, actual, w.outdoor(sim.now), w.sun)["wx"] == want
+
+
+def test_a_learned_model_with_history_refuses_without_weather():
+    truth, rooms, units, s = _house()
+    sh, sim = _shadow_run(coupled.the_house(), 1)
+    sh.learned = _WxLM([r.id for r in rooms], [u.id for u in units])
+    try:
+        sh.learned_state(sim.now, {r.id: 65.0 for r in rooms}, {})
+    except ValueError:
+        return
+    raise AssertionError("a history-window model must not plan without the weather")

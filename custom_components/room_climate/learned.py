@@ -9,7 +9,8 @@ Two parts, in 15-minute blocks:
 
 A file with "linear" is the hybrid design: per temperature a signed linear response (heating can only warm, in proportion to run
 time and to how hard the unit was asked to work) plus trees for the rest, and no clock anywhere (with it, the model had learned the
-schedule's routine: that rooms stop cooling at 6 am by themselves). Files without it are read as before.
+schedule's routine: that rooms stop cooling at 6 am by themselves). Files without it are read as before. A hybrid file with "leak"
+also reads the shared-compressor leak: a unit left in heat (cool) but idle still warms (cools) its room while another unit runs.
 """
 from __future__ import annotations
 
@@ -53,6 +54,10 @@ class LearnedHouse:
         self.linear = [[(list(zip(k["i"], k["c"])), k["b"]) for k in h] for h in d["linear"]] if d.get("linear") else None
         self.room_models = [Trees(m) for m in (d["room_trees"] if self.linear else d["room_models"])]
         self.meta = d.get("meta", {})
+        self.leak = bool(d.get("leak")) and self.linear is not None
+        # "wx": the 6 h history window and the plan's weather (tools/learned_house.wx_feats); rollout then needs `wx`
+        w = d.get("wx") if self.linear is not None else None
+        self.wx = None if not w else {"lags": [int(g) for g in w["lags"]], "hours": int(w["hours"]), "sun": list(w["sun"])}
 
     @staticmethod
     def _unit_x(mode, sp, fan_auto, reading, tr15, run15, run60, since, running_now, out, hs, hc):
@@ -68,8 +73,33 @@ class LearnedHouse:
         return ([1.0 if q == k else 0.0 for q in range(nT)] + [T[k], tr15[k], tr30[k], out - T[k], sun]
                 + nb + blocks + [hs, hc])
 
+    def wx_x(self, wx: dict, T0: list, k: int, s: int) -> list:
+        """The wx inputs for temperature k at horizon block s, exactly as tools/learned_house.wx_feats builds them from the log.
+        wx: {"lags": {"15": temps then, ...}, "hours": [per past hour, newest first: {"heat", "cool", "power" (W), "freq" (Hz)
+        per unit, "out", "sun": [h, e, s, w]}], "plan": [per 15-min block: {"out", "sun": [h, e, s, w]}]}. Missing: 0, as
+        training saw NaN (nan_to_num)."""
+        nb, nT, nu, ns = self.nb, len(T0), len(self.units), len(self.wx["sun"])
+        z = lambda v: 0.0 if v is None or v != v else float(v)
+        t0 = T0[k]
+        a = []
+        for q in range(nb):
+            if q <= s:
+                b = wx["plan"][q]
+                a += [z(None if b.get("out") is None else b["out"] - t0)] + [z(v) for v in (b.get("sun") or [None] * ns)]
+            else:
+                a += [0.0] * (1 + ns)
+        lag = wx["lags"]
+        a += [z(None if lag[str(g)][k] is None else t0 - lag[str(g)][k]) for g in self.wx["lags"]]
+        for g in ("60", "180"):
+            a += [z(None if (T0[q] != T0[q] or lag[g][q] is None) else T0[q] - lag[g][q]) for q in range(nT)]
+        for h in wx["hours"][:self.wx["hours"]]:
+            a += [z(v) for v in h["heat"]] + [z(v) for v in h["cool"]] + [z(None if v is None else v / 1000.0) for v in h["power"]] \
+                + [z(None if v is None else v / 100.0) for v in h["freq"]] + [z(None if h.get("out") is None else h["out"] - t0)] \
+                + [z(v) for v in (h.get("sun") or [None] * ns)]
+        return [z(v) for v in a]
+
     def rollout(self, T0: list, T15: list, T30: list, past_runs: list, since: list, running: list, minute_of_day: float,
-                plan: list, outdoor: list, sun: list, steps: int = None, runs: list = None) -> list:
+                plan: list, outdoor: list, sun: list, steps: int = None, runs: list = None, wx: dict = None) -> list:
         """Every temperature (self.names order) at the end of each block.
         T0/T15/T30: temperatures now, 15 and 30 min ago (no None: fill missing rooms before calling).
         past_runs: the last 4 blocks' run fraction per unit, oldest first. since: minutes since each unit started or
@@ -85,6 +115,7 @@ class LearnedHouse:
         ang = 2 * math.pi * minute_of_day / 1440
         hs0, hc0 = math.sin(ang), math.cos(ang)
         gheat = [[0.0] * NB for _ in range(nu)]; gcool = [[0.0] * NB for _ in range(nu)]
+        lheat = [[0.0] * NB for _ in range(nu)]; lcool = [[0.0] * NB for _ in range(nu)]   # leak drive (leak_block in tools/learned_house.py)
         preds = []
         for s in range(steps):
             T = T0 if s == 0 else preds[-1]
@@ -111,16 +142,30 @@ class LearnedHouse:
                 on = this[j] > 0.5
                 since[j] = 0.0 if on != (running[j] > 0.5) else min(since[j] + STEP, 240)
                 running[j] = 1.0 if on else 0.0
+            if self.leak:
+                sh = sum(heat[j][s] for j in range(nu)); sc = sum(cool[j][s] for j in range(nu))
+                for j in range(nu):
+                    md = plan[s][j][0]
+                    if md == 0:
+                        lheat[j][s] = (1.0 - heat[j][s]) * min(1.0, sh - heat[j][s])
+                    elif md in (1, 2):
+                        lcool[j][s] = (1.0 - cool[j][s]) * min(1.0, sc - cool[j][s])
             blocks = [v for row in heat for v in row] + [v for row in cool for v in row]
             o = sum(outdoor[:s + 1]) / (s + 1); sn = sum(sun[:s + 1]) / (s + 1)
             m = self.room_models[s]
             if self.linear is not None:
                 blocks += [v for row in gheat for v in row] + [v for row in gcool for v in row]
+                if self.leak:
+                    blocks += [v for row in lheat for v in row] + [v for row in lcool for v in row]
                 row = []
                 for k, (co, b) in enumerate(self.linear[s]):
                     if T0[k] != T0[k]:
                         row.append(T0[k]); continue
                     x = self._room_x(T0, tr15, tr30, blocks, o, sn, 0.0, 0.0, k)[:-2]
+                    if self.wx is not None:
+                        if wx is None:
+                            raise ValueError("this learned model needs the history window and the plan's weather (wx)")
+                        x = x + self.wx_x(wx, T0, k, s)
                     row.append(T0[k] + b + sum(c * x[q] for q, c in co) + m.predict(x))
                 preds.append(row)
                 continue
