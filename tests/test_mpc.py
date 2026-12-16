@@ -456,3 +456,15 @@ def test_a_learned_model_with_history_refuses_without_weather():
     except ValueError:
         return
     raise AssertionError("a history-window model must not plan without the weather")
+
+
+def test_learned_state_works_for_a_model_without_the_history_window():
+    truth, rooms, units, s = _house()
+    sh, sim = _shadow_run(coupled.the_house(), 1)
+    lm = _WxLM([r.id for r in rooms], [u.id for u in units]); lm.wx = None
+    sh.learned = lm
+    temps = {r.id: sim.reading(r.id) for r in rooms}
+    actual = {u.id: {"mode": sim.mode[u.id], "setpoint": sim.sp[u.id], "running": sim.running[u.id]} for u in units}
+    w = coupled.Weather(datetime.fromisoformat("2026-10-16T00:00:00-07:00"), 2, mean=52, seed=5)
+    ls = sh.learned_state(sim.now, temps, actual, w.outdoor(sim.now), w.sun)
+    assert "wx" not in ls and len(ls["outdoor"]) == 8

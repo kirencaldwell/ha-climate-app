@@ -269,11 +269,12 @@ class ShadowPlanner:
                 val = v if target - t <= timedelta(minutes=10) else None
             return val
         lags = {}
-        for g in sorted(set(lm.wx["lags"]) | {60, 180}):
+        spec = lm.wx or {"lags": [], "hours": 0}   # a model without the history window still gets the plan's weather
+        for g in sorted(set(spec["lags"]) | ({60, 180} if lm.wx else set())):
             row = [back(self.readings.get(r), g) for r in lm.rooms] + [back(self.inlets.get(u), g) for u in lm.units]
             lags[str(g)] = [None if v is None else float(v) for v in row]
         hours = []
-        for q in range(lm.wx["hours"]):
+        for q in range(spec["hours"]):
             lo, hi = now - timedelta(minutes=60 * (q + 1)), now - timedelta(minutes=60 * q)
             es = [e for e in self.wxlog if lo < e["t"] <= hi]
             mean = lambda xs: (sum(xs) / len(xs)) if xs else None
