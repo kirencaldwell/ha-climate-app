@@ -1006,11 +1006,11 @@ class Manager:
                     cmd.reason = f"{c.reason} -> {cmd.reason}"
             elif ctl == MODEL:
                 cmd, changed = c, False
-            if ctl == MODEL and not (exp_cmds and u.id in exp_cmds) and u.id not in defrosting:
-                cmd = self._guard(u, cmd, rooms, readings, busy, now, settings)
             else:
                 # Keep setpoints steady (inverter efficiency): small or too-frequent changes hold the previous one.
                 cmd, changed = core.stabilize(c, sent.get(u.id), now, settings)
+            if ctl == MODEL and not (exp_cmds and u.id in exp_cmds) and u.id not in defrosting:
+                cmd = self._guard(u, cmd, rooms, readings, busy, now, settings)
             if changed and cmd.setpoint is not None:
                 sent[u.id] = (cmd, now)
             state = states.setdefault(u.id, core.UnitState())
