@@ -249,6 +249,45 @@ def residual_nightly():
     return out
 
 
+def weekly_proposals(force=False):
+    """Mondays (or --proposals): draft experiments for the next agreed experiment day from the latest gate verdict, into
+    ~/.local/share/room-climate-watch/ml/proposals.md. Drafts only: nothing runs without the owner's OK, and Bedroom 3 is
+    occupied (only in-tolerance tests there, and only with a fresh OK)."""
+    if not force and datetime.now().weekday() != 0:
+        return None
+    try:
+        g = json.load(open(os.path.join(WORK, "gate.json")))
+    except (OSError, ValueError):
+        return None
+    lines = [f"# Experiment proposals, {datetime.now():%Y-%m-%d}", "",
+             "Drafts from the last nightly gate. Nothing runs without the owner's OK; Bedroom 3 only within tolerance and with a fresh OK.", ""]
+    cand = (g.get("board") or {}).get("candidate") or {}
+    worst = sorted(((v["120"]["rmse"], r, v["120"]) for r, v in cand.items() if "120" in v and v["120"]["n"] >= 12), reverse=True)[:3]
+    for rm, r, v in worst:
+        dn = ""
+        if v.get("day") and v.get("night"):
+            dn = f" (day {v['day']:.2f}, night {v['night']:.2f})"
+        lines.append(f"- {r}: 2 h error {rm:.2f} F{dn}, bias {v['bias']:+.2f}.")
+    sg = g.get("signs") or {}
+    if sg.get("violations"):
+        lines += ["", f"What-if signs: {sg['violations']} of {sg['checks']} wrong, e.g. " + "; ".join(sg.get("examples", [])[:3])]
+    cross = sg.get("cross") or {}
+    lines += ["", "Proposed tests (each about 2 h, at a time the rooms involved are unoccupied or within tolerance):"]
+    lines.append("1. Leak, Bedroom 3: air handler steady for 2 h, Bedroom 3's unit alternating OFF and IDLE (heat, low setpoint) in "
+                 "30-min blocks. Measures the leak gain the planner relies on. Comfort cost: Bedroom 3 may drift up to ~1 F. Needs the owner's OK.")
+    if "air_handler" in cross:
+        lines.append(f"2. Air handler step: from rest, one steady 60-min run in the afternoon, everything else off. The model says it "
+                     f"warms its rooms {cross['air_handler']['own']:+.2f} F in 2 h and most elsewhere {cross['air_handler']['most']}.")
+    lines.append("3. Primary unit: two 45-min runs at different setpoints (+2 and +4 F over the room), the air handler off. "
+                 "Separates the unit's own effect from the shared compressor's.")
+    nud = sum(v["120"].get("n_nudged", 0) for v in cand.values() if "120" in v)
+    lines += ["", f"Nudged forecasts so far: {nud} (the exploration nudge is {'on' if nud else 'off or new'})."]
+    path = os.path.join(WORK, "proposals.md")
+    open(path, "w").write("\n".join(lines) + "\n")
+    print(f"experiment proposals written to {path}", flush=True)
+    return path
+
+
 def read_logs_tail(path, n=50):
     """The last rows of one day's log (the newest timestamp)."""
     raw = gzip.open(path, "rt").read() if path.endswith(".gz") else open(path).read()
@@ -349,6 +388,7 @@ def main():
     if a.push or a.push_force:
         report["learned"] = learned_nightly(a.push_force)
         report["residual"] = residual_nightly()
+        report["proposals"] = weekly_proposals()
     json.dump(report, open(os.path.join(WORK, "report.json"), "w"), indent=1)
     with open(os.path.join(WORK, "history.jsonl"), "a") as f:
         f.write(json.dumps({k: report[k] for k in ("at", "rows_rebuilt", "rows_live", "walk_forward")}) + "\n")

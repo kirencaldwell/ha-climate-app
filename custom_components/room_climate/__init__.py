@@ -1069,6 +1069,23 @@ class Manager:
         await self._shadow_tick(now, rooms, units, readings, settings)
         await self._log(now, rooms, units, predicted, info)
 
+    def _sync_doors(self, now):
+        """Doors tied to a contact sensor (opening_link) take its state: on/open -> "open", off/closed -> "closed", fresh
+        each tick (full confidence). The log records each change ("ops"), so training sees the door."""
+        for o in self.data.get("openings", []):
+            e = o.get("entity")
+            if not e or o.get("kind") != "door":
+                continue
+            st = self.hass.states.get(e)
+            if st is None or st.state in BAD_STATES:
+                continue
+            new = "open" if st.state in ("on", "open", "opening") else "closed" if st.state in ("off", "closed", "closing") else None
+            if new is None:
+                continue
+            if o.get("state") != new:
+                o["state"], o["changed"] = new, now.isoformat()
+            o["confirmed"] = now.isoformat()
+
     def _nudge(self, u, cmd, rooms, readings, now, settings):
         """The exploration nudge (core.dither_offset; off unless explore_dither_f is set): a small setpoint offset, fixed per
         block and logged, so the nightly training sees what a command does independently of the house's state."""
@@ -1139,6 +1156,7 @@ class Manager:
                 return hm.sun_from_irradiance(hm.sun_elevation(t, lat, lon), hm.sun_azimuth(t, lat, lon), *irr)
             return hm.sun_at(t, lat, lon, cloud_ahead(t))
 
+        self._sync_doors(now)
         self.shadow.set_openings(self.data.get("openings", []), {r.id: r.unit for r in rooms}, now,
                                  (settings.opening_conf_floor, settings.opening_conf_fresh, settings.opening_conf_tau_h))
         self.shadow.set_correct(settings.observer_on)
@@ -1809,6 +1827,8 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
         old = next((o for o in items if o["id"] == it["id"]), None)
         now = dt_util.now().isoformat()
         it["changed"] = now if old is None or old.get("state") != it["state"] else old.get("changed", now)
+        if old is not None and old.get("entity"):
+            it.setdefault("entity", old["entity"])   # a save from the card keeps the door's sensor link
         if old is None:
             items.append(it)
         else:
@@ -1854,6 +1874,23 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
     @websocket_api.async_response
     async def ws_note_remove(hass, connection, msg):
         mgr.data["notes"] = [n for n in mgr.data.get("notes", []) if n["id"] != msg["id"]]
+        await mgr.async_save()
+        connection.send_result(msg["id"], mgr.snapshot())
+
+    @websocket_api.websocket_command({"type": f"{DOMAIN}/opening_link", vol.Required("id"): str,
+                                      vol.Required("entity"): vol.Any(None, vol.Match(r"^(binary_sensor|input_boolean|cover)\.[a-z0-9_]+$"))})
+    @websocket_api.async_response
+    async def ws_opening_link(hass, connection, msg):
+        """Tie a door to a contact sensor (None: untie): its state then follows the sensor (Manager._sync_doors)."""
+        o = next((x for x in mgr.data.get("openings", []) if x["id"] == msg["id"]), None)
+        if o is None or o.get("kind") != "door":
+            connection.send_error(msg["id"], "not_found", "no door with that id")
+            return
+        if msg["entity"]:
+            o["entity"] = msg["entity"]
+        else:
+            o.pop("entity", None)
+        _LOGGER.info("door %s now follows %s", o.get("name"), msg["entity"] or "nothing (set by hand)")
         await mgr.async_save()
         connection.send_result(msg["id"], mgr.snapshot())
 
