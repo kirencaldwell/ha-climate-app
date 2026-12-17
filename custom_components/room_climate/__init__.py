@@ -119,6 +119,7 @@ class Manager:
         self._stop_at: dict = {}  # unit id -> when its compressor last stopped (the cycling guard's minimum off time)
         self._starts: dict = {}  # unit id -> deque of its compressor start times in the last hour (the start cap)
         self.explore: dict = {}  # unit id -> the exploration nudge (F) in its current command (core.dither_offset)
+        self.manual_at: dict = {}  # unit id -> when someone changed a room it serves (the guard steps aside once for the next plan)
         self.guard_held: dict = {}  # unit id -> why the cycling guard last changed its command, and when
         self._coast: dict = {}  # unit id -> {"until", "room"}: its rooms coasting on the run that just ended
         self.drives: dict[str, core.DriveState] = {}  # unit id -> its outer loop (core.drive)
@@ -853,12 +854,16 @@ class Manager:
         cur = st.attributes.get("current_temperature") if st else None
         return None if cur is None else TemperatureConverter.convert(float(cur), self.hass.config.units.temperature_unit, F)
 
-    def replan_now(self, why: str) -> None:
+    def replan_now(self, why: str, room_id: str = None) -> None:
         """Someone changed what a room should be (a hold from the wall screen, the card or a service; a target, schedule or
         priority): plan at the next tick instead of waiting up to plan_every for the next scheduled plan. A plan running now
-        finishes first; the cycling guard still applies to whatever the new plan asks."""
+        finishes first. The cycling guard steps aside once, for the first command the new plan gives the room's own unit
+        (a person asked: answer now, not after a minimum off or run time); from then on it applies as usual."""
         self.shadow.next_plan = None
         self.shadow.next_joint = None
+        room = next((r for r in self.data.get("rooms", []) if r["id"] == room_id), None) if room_id else None
+        if room and room.get("unit"):
+            self.manual_at[room["unit"]] = dt_util.now()
         _LOGGER.info("replanning now: %s", why)
 
     async def async_set_hold(self, room_id: str, temperature=None, weight=None, hours=None) -> None:
@@ -874,7 +879,7 @@ class Manager:
         if temperature is not None or weight is not None:
             room["hold_until"] = (dt_util.utcnow() + timedelta(hours=float(hours))).isoformat() if hours else None
         _LOGGER.info("hold on %s: temp=%s weight=%s hours=%s", room_id, room.get("hold_temp"), room.get("hold_priority"), hours)
-        self.replan_now(f"hold on {room_id}")
+        self.replan_now(f"hold on {room_id}", room_id)
         await self.async_save()
         await self.async_tick()
 
@@ -885,7 +890,7 @@ class Manager:
         for k in ("hold_temp", "hold_priority", "hold_until"):
             room.pop(k, None)
         _LOGGER.info("hold on %s cleared", room_id)
-        self.replan_now(f"hold on {room_id} cleared")
+        self.replan_now(f"hold on {room_id} cleared", room_id)
         await self.async_save()
         await self.async_tick()
 
@@ -1127,6 +1132,15 @@ class Manager:
             urgent |= (t < lo) if cmd.mode != "cool" else (t > hi)
         mode_change = (prev is not None and prev.mode in ("heat", "cool") and cmd.mode in ("heat", "cool")
                        and cmd.mode != prev.mode)
+        asked = self.manual_at.get(u.id)
+        plan_at = self.shadow.jplan_at or self.shadow.plan_at
+        if asked is not None and plan_at is not None and plan_at >= asked:   # the first plan made after a person's change
+            self.manual_at.pop(u.id, None)
+            if not urgent and not mode_change:
+                _LOGGER.info("cycling guard %s: stepping aside once for a manual change (sending %s %s)", u.id, cmd.mode, cmd.setpoint)
+            urgent = True
+        elif asked is not None and core.elapsed(now, asked) > 1800:          # no plan came: forget it
+            self.manual_at.pop(u.id, None)
         out, why = core.cycle_guard(cmd, prev, running, run_s, off_s, len(starts), settings, urgent, mode_change)
         if why:
             if (self.guard_held.get(u.id) or {}).get("why", "").split(":")[0] != why.split(":")[0]:
@@ -1812,7 +1826,7 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
             room.pop("hold_until", None)  # nothing held any more
         changed = [k for k in ("priority", "default_temp", "schedule", "priority_schedule", "hold_temp", "hold_priority", "hold_hours") if k in msg]
         if changed:
-            mgr.replan_now(f"{room['id']}: {', '.join(changed)} changed")
+            mgr.replan_now(f"{room['id']}: {', '.join(changed)} changed", room["id"])
         await mgr.async_save()
         await mgr.async_tick()
         connection.send_result(msg["id"], mgr.snapshot())
