@@ -126,8 +126,13 @@ def prewarm(sh, L, i0, rooms, units, weather):
         sh.observe(t, temps, actual, weather.outdoor(t), weather.sun(t))
 
 
-def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True):
-    """One closed-loop night. lm: a learned.LearnedHouse to plan with (None: the thermal model). -> metrics dict."""
+def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True, trace_every=0, follow=False):
+    """One closed-loop night. lm: a learned.LearnedHouse to plan with (None: the thermal model). -> metrics dict.
+    trace_every (min): also return "trace": every that many minutes, each room's simulated temperature and target and each
+    unit's mode / setpoint / running. follow: don't plan; command the simulated units exactly as the log says the real ones
+    were (the same simulated house under what really happened: the fair baseline for a new controller)."""
+    from zoneinfo import ZoneInfo
+    start = start.astimezone(ZoneInfo("America/Los_Angeles"))   # the house's clock (the log's first days may be in PDT)
     settings = core.settings_from(cfg.get("settings"))
     rooms, units = rooms_units(cfg, m)
     weather = LogWeather(L)
@@ -153,8 +158,19 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
     since_change = {u.id: None for u in units}
     was_running = {u.id: sim.running.get(u.id, False) for u in units}
     err2, n_err, unserved_min = 0.0, 0, 0
+    trace, sent, within_w, all_w = [], {}, 0.0, 0.0
+    logged_cmd = {}
     for minute in range(int(hours * 60)):
         now = sim.now
+        if follow:
+            i = i0 + minute
+            for j, u in enumerate(L.units):
+                if u not in sim.mode or i >= L.n:
+                    continue
+                md = int(L.mode[i, j])
+                c = (LMODES[md] if 0 <= md < len(LMODES) else "off", None if L.sp[i, j] != L.sp[i, j] else float(L.sp[i, j]))
+                if logged_cmd.get(u) != c:
+                    sim.command(u, *c); logged_cmd[u] = c
         temps = {r.id: sim.reading(r.id) for r in rooms if r.id in sim.temps}
         running = {u.id: sim.action(u.id) in ("heating", "cooling") for u in units}
         actual = {u.id: {"mode": sim.mode[u.id], "running": running[u.id], "setpoint": sim.sp[u.id], "temp": sim.unit_temp(u.id),
@@ -172,11 +188,19 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
         he = core.house_error(rooms, temps, now, settings)
         if he:
             err2 += he["weighted_rms_F"] ** 2; n_err += 1
+        for r in rooms:   # the dashboard's comfort share: rooms you care about with a unit of their own, weighted by priority
+            pr = core.room_priority(r, now)
+            if pr >= 1 and r.unit and r.id in temps:
+                all_w += pr; within_w += pr * (abs(temps[r.id] - core.target_temp(r, now)) <= 1.0)
+        if trace_every and minute % trace_every == 0:
+            trace.append({"t": now.isoformat(),
+                          "rooms": {r.id: [round(temps[r.id], 2), core.target_temp(r, now)] for r in rooms if r.id in temps},
+                          "units": {u.id: [sim.mode[u.id], sim.sp[u.id], int(running[u.id])] for u in units}})
         for r in rooms:
             if core.room_priority(r, now) >= 10 and r.id in temps and temps[r.id] < core.target_temp(r, now) - 1.0:
                 unserved_min += 1
                 break
-        if now >= next_plan:
+        if not follow and now >= next_plan:
             next_plan = now + timedelta(minutes=every_min)
             kw = dict(lagged=dict(sim.effect), fans=dict(sim.fan), comp={"h": sim.comp_min / 60},
                       unit_temps={u.id: sim.unit_temp(u.id) for u in units})
@@ -208,6 +232,15 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
                         cmd = core.Command("off", None, "plan: fully off")
                     else:
                         cmd = core.Command(house.mode, setpoints.get(u.id), "plan")
+                    # the live pipeline's calming step (core.steady_model): gentle wall units, setpoint hysteresis
+                    own = [r for r in rooms if r.unit == u.id and r.id in temps]
+                    ut = sim.unit_temp(u.id)
+                    thermo_sp = (core.target_temp(own[0], now) + (ut - temps[own[0].id])) if (own and ut is not None) else None
+                    gentle = u.id in [x.strip() for x in (getattr(settings, "steady_units", "") or "").split(",") if x.strip()]
+                    if hasattr(core, "steady_model"):
+                        cmd, changed, _ = core.steady_model(cmd, thermo_sp, sent.get(u.id), ut, now, settings, gentle)
+                        if changed and cmd.setpoint is not None:
+                            sent[u.id] = (cmd, now)
                     out, why = guard.apply(u, cmd, running[u.id], rooms, temps, now, settings)
                     held += why is not None
                     sim.command(u.id, out.mode, out.setpoint)
@@ -221,7 +254,8 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
             "short_rests": {u: short(v, settings.min_off_min or 10) for u, v in rests.items()},
             "min_run_min": {u: round(min(v), 1) if v else None for u, v in runs.items()},
             "unserved_p10_h": round(unserved_min / 60, 2), "energy_unit_h": round(sim.energy, 2),
-            "plans": plans, "plan_failures": fails, "guard_holds": held, "plan_s_mean": round(plan_s / max(1, plans), 2)}
+            "plans": plans, "plan_failures": fails, "guard_holds": held, "plan_s_mean": round(plan_s / max(1, plans), 2),
+            "within": round(within_w / all_w, 3) if all_w else None, **({"trace": trace} if trace_every else {})}
 
 
 def main():
