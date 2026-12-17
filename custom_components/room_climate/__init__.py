@@ -853,6 +853,14 @@ class Manager:
         cur = st.attributes.get("current_temperature") if st else None
         return None if cur is None else TemperatureConverter.convert(float(cur), self.hass.config.units.temperature_unit, F)
 
+    def replan_now(self, why: str) -> None:
+        """Someone changed what a room should be (a hold from the wall screen, the card or a service; a target, schedule or
+        priority): plan at the next tick instead of waiting up to plan_every for the next scheduled plan. A plan running now
+        finishes first; the cycling guard still applies to whatever the new plan asks."""
+        self.shadow.next_plan = None
+        self.shadow.next_joint = None
+        _LOGGER.info("replanning now: %s", why)
+
     async def async_set_hold(self, room_id: str, temperature=None, weight=None, hours=None) -> None:
         """Hold a room at a temperature and/or a weight for `hours` (service room_climate.set_hold; the wall screen uses it).
         Whatever is not given keeps its current hold, if any; no hours means until it is cleared."""
@@ -866,6 +874,7 @@ class Manager:
         if temperature is not None or weight is not None:
             room["hold_until"] = (dt_util.utcnow() + timedelta(hours=float(hours))).isoformat() if hours else None
         _LOGGER.info("hold on %s: temp=%s weight=%s hours=%s", room_id, room.get("hold_temp"), room.get("hold_priority"), hours)
+        self.replan_now(f"hold on {room_id}")
         await self.async_save()
         await self.async_tick()
 
@@ -876,6 +885,7 @@ class Manager:
         for k in ("hold_temp", "hold_priority", "hold_until"):
             room.pop(k, None)
         _LOGGER.info("hold on %s cleared", room_id)
+        self.replan_now(f"hold on {room_id} cleared")
         await self.async_save()
         await self.async_tick()
 
@@ -1800,6 +1810,9 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
             room["hold_until"] = None if not h else (dt_util.utcnow() + timedelta(hours=h)).isoformat()  # real hours, even across DST
         if ("hold_temp" in msg or "hold_priority" in msg) and room.get("hold_temp") is None and room.get("hold_priority") is None:
             room.pop("hold_until", None)  # nothing held any more
+        changed = [k for k in ("priority", "default_temp", "schedule", "priority_schedule", "hold_temp", "hold_priority", "hold_hours") if k in msg]
+        if changed:
+            mgr.replan_now(f"{room['id']}: {', '.join(changed)} changed")
         await mgr.async_save()
         await mgr.async_tick()
         connection.send_result(msg["id"], mgr.snapshot())
