@@ -967,3 +967,49 @@ def test_exploration_nudge_only_near_target_and_never_on_skipped_rooms():
     assert not core.dither_allowed("air_handler", rooms, {"kitchen": 66.0}, now, s)      # 2 F off target
     assert not core.dither_allowed("minisplit_2", rooms, {"bedroom_3": 66.0}, now, s)    # skipped room
     assert not core.dither_allowed("air_handler", rooms, {}, now, s)                     # no reading
+
+
+# ---- steady_model: calmer planner commands ----
+def _sm_cmd(mode, sp):
+    return core.Command(mode, sp, "model: joint", True, sp)
+
+
+def test_steady_gentle_caps_a_wall_unit_push_at_its_target():
+    s = core.Settings()
+    now = datetime(2026, 12, 17, 1, 20)
+    cmd, changed, why = core.steady_model(_sm_cmd("heat", 68.9), 65.8, None, 64.4, now, s, gentle=True)
+    assert cmd.setpoint <= 65.8 + s.steady_push_f + 0.5 and changed and why.startswith("gentle")
+
+
+def test_steady_gentle_leaves_resting_setpoints_alone():
+    s = core.Settings()
+    cmd, _, why = core.steady_model(_sm_cmd("heat", 62.6), 65.8, None, 64.4, datetime(2026, 12, 17), s, gentle=True)
+    assert cmd.setpoint == 62.6 and why is None
+
+
+def test_steady_holds_a_small_or_recent_move_on_the_same_side():
+    s = core.Settings()
+    t0 = datetime(2026, 12, 17, 7, 13)
+    prev = (_sm_cmd("heat", 72.5), t0)
+    cmd, changed, _ = core.steady_model(_sm_cmd("heat", 73.4), None, prev, 68.9, t0 + timedelta(minutes=10), s)
+    assert cmd.setpoint == 72.5 and not changed          # still "run", 10 min later: hold
+    cmd, changed, _ = core.steady_model(_sm_cmd("heat", 70.7), None, prev, 68.9, t0 + timedelta(minutes=40), s)
+    assert cmd.setpoint == 70.7 and changed               # a real move after the interval goes through
+
+
+def test_steady_lets_a_run_rest_flip_through_at_once():
+    s = core.Settings()
+    t0 = datetime(2026, 12, 17, 8, 13)
+    prev = (_sm_cmd("heat", 72.5), t0)
+    cmd, changed, _ = core.steady_model(_sm_cmd("heat", 65.3), None, prev, 69.8, t0 + timedelta(minutes=5), s)
+    assert cmd.setpoint == 65.3 and changed               # 72.5 (run) -> 65.3 (rest): not held
+
+
+def test_steady_bypass_and_mode_change_go_through():
+    s = core.Settings()
+    t0 = datetime(2026, 12, 17, 9, 34)
+    prev = (_sm_cmd("heat", 65.3), t0)
+    cmd, changed, _ = core.steady_model(_sm_cmd("heat", 66.0), None, prev, 68.0, t0 + timedelta(minutes=1), s, bypass=True)
+    assert cmd.setpoint == 66.0 and changed
+    cmd, changed, _ = core.steady_model(core.Command("off", None, "x"), None, prev, 68.0, t0 + timedelta(minutes=1), s)
+    assert cmd.mode == "off" and changed

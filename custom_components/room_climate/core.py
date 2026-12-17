@@ -164,6 +164,12 @@ class Settings:
     max_offset: float = 6.0  # clamp on sensor-vs-unit-sensor compensation
     # Inverter efficiency: keep setpoints steady so the compressor modulates instead of stopping and starting.
     setpoint_min_change: float = 1.0  # ignore setpoint moves smaller than this (F)
+    # Calmer planner commands (steady_model): the planner's setpoints, like the thermostat's, change only for a reason.
+    model_steady: bool = True
+    steady_min_change: float = 1.0  # a planner setpoint move smaller than this is held (F)...
+    steady_min_interval_s: int = 1800  # ...and so is any move within this long of the last one, unless it flips run <-> rest
+    steady_units: str = "minisplit_1,minisplit_2"  # units that heat at a gentle setpoint: at most the room's own target
+    steady_push_f: float = 0.5  # (corrected for the unit's sensor) plus this, never a 3-4 F push
     setpoint_min_interval_s: int = 900  # at most one setpoint change per unit this often (mode changes excepted)
     # Outer loop (see drive): set each unit's setpoint relative to its room so it pushes gently, instead of sending
     # the target and letting the unit blast at full output until it overshoots. Off = the old fixed-setpoint behaviour.
@@ -610,6 +616,45 @@ def stabilize(cmd: Command, prev: Optional[tuple[Command, datetime]], now: datet
         return Command(cmd.mode, pcmd.setpoint, f"{cmd.reason} (holding {pcmd.setpoint:g}°: recently changed)",
                        cmd.active, cmd.raw), False
     return cmd, True
+
+
+def steady_model(cmd: Command, thermo_sp: Optional[float], prev: Optional[tuple[Command, datetime]],
+                 unit_temp: Optional[float], now: datetime, settings: Settings, gentle: bool = False,
+                 bypass: bool = False) -> tuple[Command, bool, Optional[str]]:
+    """Calm a planner command before it goes out. Returns (command, changed, why or None).
+
+    gentle (wall units): in heat, the setpoint is at most `thermo_sp` (what the thermostat controller would send: the
+    room's target corrected for the unit's own sensor) + steady_push_f, so a start runs the unit at the target and lets its
+    inverter modulate instead of pushing 3-4 F over and overshooting a small room; in cool, at least thermo_sp - push.
+    Resting setpoints are left alone.
+
+    Hysteresis (all units): same mode as the last sent command, a move under steady_min_change, or any move within
+    steady_min_interval_s of the last change, keeps the previous setpoint, unless it flips the unit between running and
+    resting (the two setpoints on either side of its own reading), which goes through at once. `bypass`: a person just
+    changed a room it serves (goes through)."""
+    why = None
+    if gentle and thermo_sp is not None and cmd.setpoint is not None and cmd.mode in ("heat", "cool"):
+        cap = thermo_sp + settings.steady_push_f if cmd.mode == "heat" else thermo_sp - settings.steady_push_f
+        over = cmd.setpoint > cap if cmd.mode == "heat" else cmd.setpoint < cap
+        if over:
+            sp = to_grid(cap)
+            why = f"gentle: {cmd.setpoint:g} -> {sp:g}"
+            cmd = replace(cmd, setpoint=sp, raw=sp, reason=f"{cmd.reason} [{why}]")
+    if not settings.model_steady or bypass or cmd.setpoint is None or prev is None:
+        return cmd, True, why
+    pcmd, at = prev
+    if pcmd.mode != cmd.mode or pcmd.setpoint is None:
+        return cmd, True, why
+    if unit_temp is not None:
+        side = lambda sp: (sp > unit_temp) if cmd.mode == "heat" else (sp < unit_temp)   # True: asks it to run
+        if side(cmd.setpoint) != side(pcmd.setpoint):
+            return cmd, True, why
+    small = abs(cmd.setpoint - pcmd.setpoint) < settings.steady_min_change
+    recent = elapsed(now, at) < settings.steady_min_interval_s
+    if small or recent:
+        held = f"steady: holding {pcmd.setpoint:g} (asked {cmd.setpoint:g}{'' if small else ', changed recently'})"
+        return replace(cmd, setpoint=pcmd.setpoint, raw=pcmd.setpoint, reason=f"{cmd.reason} [{held}]"), False, held
+    return cmd, True, why
 
 
 @dataclass

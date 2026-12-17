@@ -119,6 +119,7 @@ class Manager:
         self._stop_at: dict = {}  # unit id -> when its compressor last stopped (the cycling guard's minimum off time)
         self._starts: dict = {}  # unit id -> deque of its compressor start times in the last hour (the start cap)
         self.explore: dict = {}  # unit id -> the exploration nudge (F) in its current command (core.dither_offset)
+        self.steady_why: dict = {}  # unit id -> how steady_model last changed its command (None: it didn't)
         self.manual_at: dict = {}  # unit id -> when someone changed a room it serves (the guard steps aside once for the next plan)
         self.guard_held: dict = {}  # unit id -> why the cycling guard last changed its command, and when
         self._coast: dict = {}  # unit id -> {"until", "room"}: its rooms coasting on the run that just ended
@@ -1009,6 +1010,7 @@ class Manager:
         for u in units:
             ctl = self.control(u.id)
             c = cmds[u.id]
+            thermo_sp = c.setpoint  # what the thermostat controller would send (the room's target, corrected for the unit's sensor)
             if ctl == MODEL:
                 d = self.shadow.decision.get(u.id) or {}
                 reason = "model: " + ((self.shadow.live_reason if settings.model_planner == "joint" else None)
@@ -1060,7 +1062,12 @@ class Manager:
                 if ctl == MODEL:
                     cmd.reason = f"{c.reason} -> {cmd.reason}"
             elif ctl == MODEL:
-                cmd, changed = c, False
+                gentle = u.id in [x.strip() for x in (settings.steady_units or "").split(",") if x.strip()]
+                cmd, changed, why = core.steady_model(c, thermo_sp, sent.get(u.id), self._unit_temp(u.entity), now, settings,
+                                                      gentle, bypass=u.id in self.manual_at)
+                if why and why != (self.steady_why.get(u.id) or ""):
+                    _LOGGER.debug("%s: %s", u.id, why)
+                self.steady_why[u.id] = why
             else:
                 # Keep setpoints steady (inverter efficiency): small or too-frequent changes hold the previous one.
                 cmd, changed = core.stabilize(c, sent.get(u.id), now, settings)
