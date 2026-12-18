@@ -1063,8 +1063,10 @@ class Manager:
                     cmd.reason = f"{c.reason} -> {cmd.reason}"
             elif ctl == MODEL:
                 gentle = u.id in [x.strip() for x in (settings.steady_units or "").split(",") if x.strip()]
+                um = (self.shadow.model.units.get(u.id) if self.shadow.model is not None else None)
+                center = ((um.stop + um.coast - um.start) / 2) if (um is not None and um.coast > 0) else None
                 cmd, changed, why = core.steady_model(c, thermo_sp, sent.get(u.id), self._unit_temp(u.entity), now, settings,
-                                                      gentle, bypass=u.id in self.manual_at)
+                                                      gentle, bypass=u.id in self.manual_at, center=center)
                 if why and why != (self.steady_why.get(u.id) or ""):
                     _LOGGER.debug("%s: %s", u.id, why)
                 self.steady_why[u.id] = why

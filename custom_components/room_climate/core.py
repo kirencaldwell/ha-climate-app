@@ -620,7 +620,7 @@ def stabilize(cmd: Command, prev: Optional[tuple[Command, datetime]], now: datet
 
 def steady_model(cmd: Command, thermo_sp: Optional[float], prev: Optional[tuple[Command, datetime]],
                  unit_temp: Optional[float], now: datetime, settings: Settings, gentle: bool = False,
-                 bypass: bool = False) -> tuple[Command, bool, Optional[str]]:
+                 bypass: bool = False, center: Optional[float] = None) -> tuple[Command, bool, Optional[str]]:
     """Calm a planner command before it goes out. Returns (command, changed, why or None).
 
     gentle (wall units): in heat, the setpoint is at most `thermo_sp` (what the thermostat controller would send: the
@@ -631,18 +631,29 @@ def steady_model(cmd: Command, thermo_sp: Optional[float], prev: Optional[tuple[
     Hysteresis (all units): same mode as the last sent command, a move under steady_min_change, or any move within
     steady_min_interval_s of the last change, keeps the previous setpoint, unless it flips the unit between running and
     resting (the two setpoints on either side of its own reading), which goes through at once. `bypass`: a person just
-    changed a room it serves (goes through)."""
+    changed a room it serves (goes through).
+
+    center: where the room really settles past a steady setpoint (F; the middle of the band it swings in on the unit's own
+    thermostat, from the fitted start/stop/coast). Given, a gentle heat setpoint is at most thermo_sp - center (cool: at
+    least thermo_sp + center), so the swing is around the target and not 2-3 F above it. A held setpoint is never kept
+    past that cap."""
     why = None
     if gentle and thermo_sp is not None and cmd.setpoint is not None and cmd.mode in ("heat", "cool"):
-        cap = thermo_sp + settings.steady_push_f if cmd.mode == "heat" else thermo_sp - settings.steady_push_f
+        push = settings.steady_push_f if center is None else -center
+        cap = thermo_sp + push if cmd.mode == "heat" else thermo_sp - push
         over = cmd.setpoint > cap if cmd.mode == "heat" else cmd.setpoint < cap
         if over:
             sp = to_grid(cap)
             why = f"gentle: {cmd.setpoint:g} -> {sp:g}"
             cmd = replace(cmd, setpoint=sp, raw=sp, reason=f"{cmd.reason} [{why}]")
+    else:
+        cap = None
     if not settings.model_steady or bypass or cmd.setpoint is None or prev is None:
         return cmd, True, why
     pcmd, at = prev
+    if cap is not None and pcmd.setpoint is not None and pcmd.mode == cmd.mode and \
+            (pcmd.setpoint > to_grid(cap) + 0.01 if cmd.mode == "heat" else pcmd.setpoint < to_grid(cap) - 0.01):
+        return cmd, True, why   # what it holds is past the gentle cap (a cap that just moved): never keep that
     if pcmd.mode != cmd.mode or pcmd.setpoint is None:
         return cmd, True, why
     if unit_temp is not None:

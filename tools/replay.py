@@ -238,7 +238,12 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
                     thermo_sp = (core.target_temp(own[0], now) + (ut - temps[own[0].id])) if (own and ut is not None) else None
                     gentle = u.id in [x.strip() for x in (getattr(settings, "steady_units", "") or "").split(",") if x.strip()]
                     if hasattr(core, "steady_model"):
-                        cmd, changed, _ = core.steady_model(cmd, thermo_sp, sent.get(u.id), ut, now, settings, gentle)
+                        um = m.units.get(u.id)
+                        center = ((um.stop + um.coast - um.start) / 2) if (um is not None and getattr(um, "coast", 0) > 0) else None
+                        try:
+                            cmd, changed, _ = core.steady_model(cmd, thermo_sp, sent.get(u.id), ut, now, settings, gentle, center=center)
+                        except TypeError:   # an older controller (no band centre)
+                            cmd, changed, _ = core.steady_model(cmd, thermo_sp, sent.get(u.id), ut, now, settings, gentle)
                         if changed and cmd.setpoint is not None:
                             sent[u.id] = (cmd, now)
                     out, why = guard.apply(u, cmd, running[u.id], rooms, temps, now, settings)

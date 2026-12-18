@@ -63,6 +63,10 @@ class UnitModel:
     # Its effect on the rooms lags its output by this time constant (h): a coil and ducts stay warm (or cold) and keep
     # blowing a while after the compressor slows or stops, so a room goes on rising after its unit stops. Fitted.
     lag_h: float = 0.0
+    # How much further (F) its reading goes on rising (heat; falling in cool) after it stops on its own: the warm coil and
+    # the room catching up. Fitted with start/stop (fit.fit_bands); the calming step (core.steady_model) aims the middle
+    # of the band the room really swings in, start below the setpoint to stop + coast above it, at the target.
+    coast: float = 0.0
     # Share of its output at each fan speed (fan mode -> factor; unlisted modes count as 1, like auto). Fitted from
     # the minute log once a unit has run at that speed and at auto, so the two can be told apart.
     fan_scale: dict = field(default_factory=dict)

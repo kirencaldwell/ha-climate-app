@@ -102,6 +102,59 @@ def fit_outputs(rows: list, units: list) -> dict:
     return res
 
 
+BAND_MIN_EVENTS = 8      # starts (stops) a unit must have made on its own before its start (stop) threshold is learned
+BAND_QUIET_MIN = 10      # a start/stop counts as the unit's own only if its setpoint and mode were unchanged this long
+
+
+def fit_bands(rows: list, units: list, sensor_rooms: dict) -> dict:
+    """Each unit's own on/off band, as the model's unit_output uses it: it starts once its setpoint is more than `start`
+    past its reading, and stops once its reading is more than `stop` past its setpoint (heat; mirrored in cool). The
+    reading is the model's (the mean of the unit's sensor rooms), so the band is in the terms the planner predicts in.
+    Learned from the starts and stops the unit made by itself (setpoint and mode unchanged for BAND_QUIET_MIN), as
+    medians; a wall unit that runs on until 2 F over its setpoint (Bedroom 3's) gets stop ~2, and the planner then
+    knows a setpoint at the target overshoots. -> {unit: {"start", "stop", "starts", "stops"}} (missing: too few)."""
+    ev = {u: {"start": [], "stop": [], "coast": []} for u in units}
+    rd_at = {u: [] for u in units}   # the model reading of each minute, for the coast after a stop
+    stops = []                       # (unit, minute index, mode, reading at the stop)
+    hist = {u: [] for u in units}   # (mode, setpoint) of the last BAND_QUIET_MIN + 1 minutes
+    was = {u: None for u in units}
+    for row in rows:
+        for u in units:
+            x = (row.get("units") or {}).get(u) or {}
+            md, sp, act = x.get("state"), x.get("sp"), x.get("action")
+            h = hist[u]
+            h.append((md, sp))
+            del h[:-(BAND_QUIET_MIN + 1)]
+            on = act in ("heating", "cooling")
+            vals = [(row.get("rooms") or {}).get(r, {}).get("temp") for r in sensor_rooms.get(u) or []]
+            vals = [v for v in vals if v is not None]
+            rd_at[u].append(sum(vals) / len(vals) if vals else None)
+            quiet = len(h) > BAND_QUIET_MIN and len(set(h)) == 1 and md in ("heat", "cool") and sp is not None
+            if quiet and vals and was[u] is not None and on != was[u]:
+                rd = sum(vals) / len(vals)
+                err = (sp - rd) if md == "heat" else (rd - sp)   # + : the setpoint is past the reading the way it works
+                ev[u]["start" if on else "stop"].append(err if on else -err)
+                if not on:
+                    stops.append((u, len(rd_at[u]) - 1, md, rd))
+            was[u] = on
+    for u, k, md, rd in stops:   # how far the reading goes on in the 30 min after the stop
+        after = [v for v in rd_at[u][k:k + 31] if v is not None]
+        if len(after) > 20:
+            ev[u]["coast"].append((max(after) - rd) if md == "heat" else (rd - min(after)))
+    res = {}
+    for u, e in ev.items():
+        got = {}
+        if len(e["start"]) >= BAND_MIN_EVENTS:
+            got["start"] = round(max(-1.0, min(2.0, sorted(e["start"])[len(e["start"]) // 2] - 0.1)), 2)
+        if len(e["stop"]) >= BAND_MIN_EVENTS:
+            got["stop"] = round(max(0.0, min(4.0, sorted(e["stop"])[len(e["stop"]) // 2] - 0.1)), 2)
+        if len(e["coast"]) >= BAND_MIN_EVENTS:
+            got["coast"] = round(max(0.0, min(3.0, sorted(e["coast"])[len(e["coast"]) // 2])), 2)
+        if got:
+            res[u] = dict(got, starts=len(e["start"]), stops=len(e["stop"]))
+    return res
+
+
 def series(rows: list, rooms: list, units: list, outputs: dict = None):
     """Per-minute lists: times, temps[room], outdoor, sun, y[unit] (signed output, before any fan scaling), unit
     readings, fan mode[unit], leak drive[unit].
@@ -682,7 +735,14 @@ def fit(rows: list, layout: dict, window: int = 30, stride: int = 10, holdout: f
         m.units[uid] = hm.UnitModel(sensor_rooms=[r for r in sr if r in m.rooms], sensor_offset=off,
                                     lag_h=round(lags.get(uid, 0) / 60, 4), fan_scale=scales.get(uid, {}),
                                     k0=r0.k0, k1=r0.k1, ymin=r0.ymin)
+    bands = fit_bands(rows, list(layout["units"]), {u: m.units[u].sensor_rooms for u in m.units})
+    for uid, b in bands.items():
+        if uid in m.units:
+            m.units[uid].start = b.get("start", m.units[uid].start)
+            m.units[uid].stop = b.get("stop", m.units[uid].stop)
+            m.units[uid].coast = b.get("coast", m.units[uid].coast)
     report["outputs"] = learned_out
+    report["bands"] = bands
     report["lags_min"] = lags
     report["fan_scale"] = {u: {"relative_to": ref_fan.get(u), **v} for u, v in scales.items() if v}
     Yv, sp_v = effective(Y, F, m), {r: splits[r] for r in m.rooms}

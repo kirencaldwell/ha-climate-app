@@ -69,6 +69,8 @@ def main():
     ap.add_argument("--end", help="end of the window (local ISO); default: the last full 5 minutes in the log")
     ap.add_argument("--every", type=int, default=5, help="minutes between plans (live: 5)")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--model", default=MODEL, help="house model JSON (default: the live one)")
+    ap.add_argument("--runs", default="follow,new", help="which simulated runs")
     a = ap.parse_args()
     code = os.path.abspath(os.path.expanduser(a.code))
     sys.path.insert(0, os.path.join(code, "tools"))
@@ -82,7 +84,7 @@ def main():
     g = comfort_fix.call({"type": "room_climate/get"})[0]
     cfg = {"settings": g.get("settings") or {}, "rooms": g["rooms"], "units": g["units"]}
     L = lh.Log(lh.load_days(DATA))
-    m = hm.HouseModel.from_dict(json.load(open(MODEL)))
+    m = hm.HouseModel.from_dict(json.load(open(a.model)))
     tz = L.t0.tzinfo
     last = L.t0 + timedelta(minutes=L.n - 1)
     end = datetime.fromisoformat(a.end).replace(tzinfo=tz) if a.end else last.replace(minute=last.minute - last.minute % 5, second=0, microsecond=0)
@@ -114,7 +116,7 @@ def main():
         d += timedelta(days=1)
     rows = sorted({r["t"]: r for r in rows if "t" in r}.values(), key=lambda r: r["t"])
     out["real"] = real_run(rows, g["rooms"], start, end, 10)
-    for name, follow in (("follow", True), ("new", False)):
+    for name, follow in [(r, r == "follow") for r in a.runs.split(",")]:
         t0 = time.time()
         res = replay.run_night(L, m, cfg, start, a.hours, every_min=a.every, trace_every=10, follow=follow)
         res["seconds"] = round(time.time() - t0)

@@ -1013,3 +1013,36 @@ def test_steady_bypass_and_mode_change_go_through():
     assert cmd.setpoint == 66.0 and changed
     cmd, changed, _ = core.steady_model(core.Command("off", None, "x"), None, prev, 68.0, t0 + timedelta(minutes=1), s)
     assert cmd.mode == "off" and changed
+
+
+def test_steady_gentle_aims_the_real_band_at_the_target_and_never_holds_past_it():
+    # Bedroom 3's unit starts ~0.4 F under its setpoint and runs on to ~2.2 F over, then the room coasts ~1 F more:
+    # it swings around setpoint + 1.4, so for a 66 F target the setpoint must be ~64.6, not 66.2.
+    s = core.Settings()
+    now = datetime(2026, 12, 18, 0, 15)
+    center = (2.24 + 1.0 - 0.44) / 2
+    cmd, changed, why = core.steady_model(_sm_cmd("heat", 66.2), 66.0, None, 64.4, now, s, gentle=True, center=center)
+    assert cmd.setpoint <= 65.3 and changed and why.startswith("gentle")
+    # a 66.2 sent before the cap applied is not held "because the move is small"
+    prev = (_sm_cmd("heat", 66.2), now - timedelta(minutes=5))
+    cmd, changed, _ = core.steady_model(_sm_cmd("heat", 66.2), 66.0, prev, 64.4, now, s, gentle=True, center=center)
+    assert cmd.setpoint <= 65.3 and changed
+
+
+def test_fit_bands_learns_a_unit_that_runs_on_past_its_setpoint():
+    import fit
+    from datetime import datetime as dtm
+    t0 = dtm(2026, 12, 1)
+    rows, temp, on = [], 64.0, False
+    for k in range(60 * 24 * 2):
+        sp = 66.2
+        if not on and temp <= sp - 0.4:
+            on = True
+        elif on and temp >= sp + 2.2:
+            on = False
+        rows.append({"t": (t0 + timedelta(minutes=k)).isoformat(),   # the reading the unit decided on
+                     "rooms": {"bedroom_3": {"temp": round(temp, 2)}},
+                     "units": {"minisplit_2": {"state": "heat", "sp": sp, "action": "heating" if on else "idle"}}})
+        temp += (0.25 if on else -0.03)
+    b = fit.fit_bands(rows, ["minisplit_2"], {"minisplit_2": ["bedroom_3"]})["minisplit_2"]
+    assert 0.2 < b["start"] < 0.6 and 1.9 < b["stop"] < 2.4 and b["coast"] < 0.3, b
