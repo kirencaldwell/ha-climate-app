@@ -1046,3 +1046,14 @@ def test_fit_bands_learns_a_unit_that_runs_on_past_its_setpoint():
         temp += (0.25 if on else -0.03)
     b = fit.fit_bands(rows, ["minisplit_2"], {"minisplit_2": ["bedroom_3"]})["minisplit_2"]
     assert 0.2 < b["start"] < 0.6 and 1.9 < b["stop"] < 2.4 and b["coast"] < 0.3, b
+
+
+def test_no_cooling_on_a_cold_night_unless_a_cared_room_is_far_over():
+    now = datetime(2026, 12, 18, 20, 10)
+    s = core.Settings()
+    rooms = [core.Room(id="primary_bedroom", name="p", unit="minisplit_1", sensor="x", default_temp=67),
+             core.Room(id="bedroom_3", name="d", unit="minisplit_2", sensor="x", default_temp=66)]
+    assert not core.cool_allowed(45.0, rooms, {"primary_bedroom": 68.9, "bedroom_3": 65.3}, now, s)   # 12-18 20:10
+    assert core.cool_allowed(45.0, rooms, {"primary_bedroom": 71.5, "bedroom_3": 65.3}, now, s)       # 4.5 F over
+    assert core.cool_allowed(75.0, rooms, {"primary_bedroom": 68.9}, now, s)                          # warm out
+    assert core.cool_allowed(None, rooms, {"primary_bedroom": 68.9}, now, s)                          # no reading

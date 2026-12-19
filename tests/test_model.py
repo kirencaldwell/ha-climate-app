@@ -160,7 +160,8 @@ def test_sim_mpc_avoids_the_heuristics_zone_conflict_flip_flop():
         {"id": "bedroom_1", "unit": "air_handler", "priority": 1, "default_temp": 67},
         {"id": "primary_bedroom", "unit": "minisplit_1", "priority": 5, "default_temp": 65},
         {"id": "bedroom_3", "unit": "minisplit_2", "priority": 4, "default_temp": 67}],
-        "units": [{"id": u} for u in truth.units], "settings": {"floor": 63.0}}
+        "units": [{"id": u} for u in truth.units], "settings": {"floor": 63.0, "cool_min_outdoor_f": None}}  # the flip-flop
+    # needs cooling allowed at 52 F outdoor; the cold-weather cool block (core.cool_allowed) would prevent it outright
     rooms, units = coupled.rooms_units_from_config(cfg, truth)
     start = datetime(2026, 10, 16)
     w = lambda: coupled.Weather(start, 2, mean=52, seed=4)

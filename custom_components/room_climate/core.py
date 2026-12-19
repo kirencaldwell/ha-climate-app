@@ -221,6 +221,11 @@ class Settings:
     free_delta: Optional[float] = None
     outdoor_entity: str = ""  # weather.* or sensor.*; empty = the first weather entity
     allow_cool: bool = True
+    # No cooling while it is this cold outdoors (F; None: no limit), unless a room you care about (priority >= 1) is
+    # more than cool_override_f over its target: a cold night cools warm rooms by itself, and cooling to fix a degree or
+    # two in one room chills the rest (12-18 20:10: all three units cooled at 45 F outdoor, Davis's Room fell to 63.5).
+    cool_min_outdoor_f: Optional[float] = 58.0
+    cool_override_f: float = 3.0
     allow_heat: bool = True
     deadband: float = 1.0  # legacy (card gauge width); kept so stored settings still load
     stop_margin: float = 0.0  # legacy
@@ -473,6 +478,15 @@ def room_costs(room: Room, current: float, predicted: Optional[float], now: date
     hot = (settings.warm_weight * w * max(0.0, hi - (t + above)) ** 2 if comfort and not free_cool else 0.0) \
         + settings.hard_weight * max(0.0, hi - ceiling) ** 2
     return cold, hot
+
+
+def cool_allowed(outdoor_f: Optional[float], rooms: list, temps: dict, now: datetime, settings: Settings) -> bool:
+    """Whether cooling may be considered now (see Settings.cool_min_outdoor_f)."""
+    lim = settings.cool_min_outdoor_f
+    if lim is None or outdoor_f is None or outdoor_f >= lim:
+        return True
+    return any(room_priority(r, now) >= 1 and temps.get(r.id) is not None
+               and temps[r.id] > target_temp(r, now) + settings.cool_override_f for r in rooms)
 
 
 def choose_mode(cold: float, hot: float, house: HouseState, now: datetime,
@@ -940,6 +954,9 @@ def control_step(units: list[Unit], rooms: list[Room], readings: dict[str, tuple
             cold += zc - zh
         else:
             hot += zh - zc
+    temps_now = {rid: v[0] for rid, v in readings.items() if v}
+    if not cool_allowed(outdoor, rooms, temps_now, now, settings):
+        hot = 0.0   # too cold outdoors to vote for cooling (Settings.cool_min_outdoor_f)
     new_house, reason = choose_mode(cold, hot, house, now, settings)
     if forced and new_house.mode != forced:
         new_house = HouseState(forced, now if house.mode != forced else house.since)

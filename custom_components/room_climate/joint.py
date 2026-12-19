@@ -309,16 +309,23 @@ class JointPlanner:
 
         # -- modes to compare (same rules as optimizer.plan) --
         forced = next((f[0] for f in fixed.values() if f[0] in ("heat", "cool")), None)
+        try:
+            out_now = outdoor(now) if callable(outdoor) else outdoor
+        except Exception:  # noqa: BLE001 - no forecast: no limit
+            out_now = None
+        cool_ok = core.cool_allowed(out_now, rooms, temps, now, settings)
         if forced:
             modes = [forced]
+        elif house.mode == "cool" and not cool_ok:
+            modes = ["off"] + (["heat"] if settings.allow_heat else [])   # too cold out to go on cooling
         elif house.mode in ("heat", "cool"):
             modes = [house.mode]
             other = "cool" if house.mode == "heat" else "heat"
             held = core.elapsed(now, house.since) if house.since else 1e9
-            if held >= settings.min_mode_s and (settings.allow_cool if other == "cool" else settings.allow_heat):
+            if held >= settings.min_mode_s and ((settings.allow_cool and cool_ok) if other == "cool" else settings.allow_heat):
                 modes.append(other)
         else:
-            modes = ["off"] + [md for md, ok in (("heat", settings.allow_heat), ("cool", settings.allow_cool)) if ok]
+            modes = ["off"] + [md for md, ok in (("heat", settings.allow_heat), ("cool", settings.allow_cool and cool_ok)) if ok]
 
         if fixed_pattern is not None:
             md = fixed_mode or forced or (house.mode if house.mode in ("heat", "cool") else "off")
