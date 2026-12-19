@@ -1865,6 +1865,8 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
                         x["name"] = nm.replace(old, new)
                         renamed.append(f"{k[:-1]} {x['id']}: {nm!r} -> {x['name']!r}")
         _LOGGER.info("renamed %s", "; ".join(renamed))
+        for u in mgr.data.get("units", []):   # the control selects refresh on this signal only: let them pick up new names
+            async_dispatcher_send(hass, SIGNAL_CONTROL, u["id"])
         await mgr.async_save()
         await mgr.async_tick()
         connection.send_result(msg["id"], {"renamed": renamed, **mgr.snapshot()})
