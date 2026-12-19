@@ -1841,7 +1841,7 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
         connection.send_result(msg["id"], mgr.snapshot())
 
     @websocket_api.websocket_command({
-        "type": f"{DOMAIN}/rename", vol.Required("kind"): vol.In(["room", "unit", "opening"]), vol.Required("id"): str,
+        "type": f"{DOMAIN}/rename", vol.Required("kind"): vol.In(["room", "unit", "opening"]), vol.Required("target"): str,
         vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=40)),
     })
     @websocket_api.async_response
@@ -1850,9 +1850,9 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
         Renaming a room also renames what is named after it: its unit ("Bedroom 3 minisplit") and its doors and
         registers ("Bedroom 3 door"). The room and unit entities follow at their next update."""
         key = {"room": "rooms", "unit": "units", "opening": "openings"}[msg["kind"]]
-        item = next((x for x in mgr.data.get(key, []) if x["id"] == msg["id"]), None)
+        item = next((x for x in mgr.data.get(key, []) if x["id"] == msg["target"]), None)   # "id" is the message's own
         if item is None:
-            connection.send_error(msg["id"], "not_found", f"unknown {msg['kind']} {msg['id']}")
+            connection.send_error(msg["id"], "not_found", f"unknown {msg['kind']} {msg['target']}")
             return
         old, new = item.get("name") or item["id"], msg["name"]
         item["name"] = new
