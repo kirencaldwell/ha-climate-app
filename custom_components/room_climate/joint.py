@@ -257,7 +257,13 @@ class JointPlanner:
                     if runb is None:  # setpoint option: the unit holds target + offset itself; whether it runs follows from the model
                         z = zone[u.id]
                         k_ = min(len(times) - 1, (a + b) // 2)
-                        tgt_u = (sum(tw[r.id][k_][0] * tw[r.id][k_][1] for r in z) / sum(tw[r.id][k_][1] for r in z)) if z else hm.unit_reading(m, u.id, cur)
+                        w_ = sum(tw[r.id][k_][1] for r in z) if z else 0.0
+                        if w_ > 0:
+                            tgt_u = sum(tw[r.id][k_][0] * tw[r.id][k_][1] for r in z) / w_
+                        elif z:   # every room it serves is "don't care" now (12-18 22:07: the night coast + a dead sensor)
+                            tgt_u = sum(tw[r.id][k_][0] for r in z) / len(z)
+                        else:
+                            tgt_u = hm.unit_reading(m, u.id, cur)
                         sps[u.id] = None if tgt_u is None else core.to_grid(max(u.min_setpoint, min(u.max_setpoint, tgt_u + gap)))
                         if bi == 0:
                             first_sp[u.id], first_fan[u.id] = sps[u.id], None

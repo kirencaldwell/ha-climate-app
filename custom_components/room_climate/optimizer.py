@@ -148,6 +148,8 @@ def plan(m: hm.HouseModel, rooms: list, units: list, temps: dict, now: datetime,
                     continue
                 k = min(n - 1, int((clock[0] - now).total_seconds() // (ps.step_min * 60)))
                 w = [tw[r.id][k][1] for r in rs]
+                if sum(w) <= 0:   # every room it serves is "don't care" now: steer by their plain average
+                    w = [1.0] * len(rs)
                 room = sum(temps[r.id] * x for r, x in zip(rs, w)) / sum(w)
                 rate = None if rates is None else sum(rates.get(r.id, 0.0) * x for r, x in zip(rs, w)) / sum(w)
                 rd = hm.unit_reading(m, u.id, temps)
