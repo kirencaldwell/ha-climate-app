@@ -28,8 +28,13 @@ class ControlSelect(SelectEntity):
         self._mgr, self._unit = mgr, ud["id"]
         self._attr_unique_id = f"{DOMAIN}_{ud['id']}_control"
         self.entity_id = f"select.{DOMAIN}_{ud['id']}_control"
-        self._attr_name = f"{ud.get('name') or ud['id']} control"
         self._attr_extra_state_attributes = {"unit": ud["id"], "entity": ud["entity"]}
+
+    @property
+    def name(self) -> str:
+        """Follows the unit's name in the config (renaming a room renames its unit too); the entity id stays."""
+        ud = next((u for u in self._mgr.data["units"] if u["id"] == self._unit), None)
+        return f"{(ud or {}).get('name') or self._unit} control"
 
     @property
     def current_option(self) -> str:

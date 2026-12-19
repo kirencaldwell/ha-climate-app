@@ -1841,6 +1841,35 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
         connection.send_result(msg["id"], mgr.snapshot())
 
     @websocket_api.websocket_command({
+        "type": f"{DOMAIN}/rename", vol.Required("kind"): vol.In(["room", "unit", "opening"]), vol.Required("id"): str,
+        vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=40)),
+    })
+    @websocket_api.async_response
+    async def ws_rename(hass, connection, msg):
+        """Rename a room, unit or opening. Ids never change (logs, models and entity ids key on them); only names do.
+        Renaming a room also renames what is named after it: its unit ("Bedroom 3 minisplit") and its doors and
+        registers ("Bedroom 3 door"). The room and unit entities follow at their next update."""
+        key = {"room": "rooms", "unit": "units", "opening": "openings"}[msg["kind"]]
+        item = next((x for x in mgr.data.get(key, []) if x["id"] == msg["id"]), None)
+        if item is None:
+            connection.send_error(msg["id"], "not_found", f"unknown {msg['kind']} {msg['id']}")
+            return
+        old, new = item.get("name") or item["id"], msg["name"]
+        item["name"] = new
+        renamed = [f"{msg['kind']} {item['id']}: {old!r} -> {new!r}"]
+        if msg["kind"] == "room" and old and old != new:
+            for k in ("units", "openings"):
+                for x in mgr.data.get(k, []):
+                    nm = x.get("name") or ""
+                    if old in nm and (k == "openings" or x.get("id") == item.get("unit") or nm.startswith(old)):
+                        x["name"] = nm.replace(old, new)
+                        renamed.append(f"{k[:-1]} {x['id']}: {nm!r} -> {x['name']!r}")
+        _LOGGER.info("renamed %s", "; ".join(renamed))
+        await mgr.async_save()
+        await mgr.async_tick()
+        connection.send_result(msg["id"], {"renamed": renamed, **mgr.snapshot()})
+
+    @websocket_api.websocket_command({
         "type": f"{DOMAIN}/opening_save",
         vol.Required("item"): vol.Schema({
             vol.Required("id"): vol.Match(r"^[a-z0-9_-]{1,40}$"),
@@ -2041,7 +2070,7 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
         hass.async_create_task(mgr.async_fit())
         connection.send_result(msg["id"], {"started": True})
 
-    for fn in (ws_get, ws_set_room, ws_set_control, ws_set_settings, ws_log_client, ws_model, ws_model_history, ws_room_history, ws_opening_save, ws_opening_confirm, ws_opening_delete, ws_metrics, ws_note_add, ws_note_remove, ws_overlay_place, ws_overlay_unplace, ws_fit_model, ws_reload_ml,
+    for fn in (ws_get, ws_set_room, ws_set_control, ws_set_settings, ws_log_client, ws_model, ws_model_history, ws_room_history, ws_opening_save, ws_rename, ws_opening_confirm, ws_opening_delete, ws_metrics, ws_note_add, ws_note_remove, ws_overlay_place, ws_overlay_unplace, ws_fit_model, ws_reload_ml,
                ws_experiment_start, ws_experiment_stop):
         websocket_api.async_register_command(hass, fn)
 

@@ -34,7 +34,6 @@ class RoomSensor(SensorEntity):
         self._mgr, self._room, self._kind = mgr, rd["id"], kind
         self._attr_unique_id = f"{DOMAIN}_{rd['id']}_{kind}"
         self.entity_id = f"sensor.{DOMAIN}_{rd['id']}_{kind}"
-        self._attr_name = f"{rd.get('name') or rd['id']} {kind}"
         if kind in ("temperature", "target"):
             self._attr_native_unit_of_measurement = "°F"
             self._attr_device_class = "temperature"
@@ -44,6 +43,12 @@ class RoomSensor(SensorEntity):
             self._attr_icon = "mdi:timer-sand"
         else:
             self._attr_icon = "mdi:scale-balance"
+
+    @property
+    def name(self) -> str:
+        """Follows the room's name in the config, so renaming a room renames its sensors (entity ids stay)."""
+        rd = next((r for r in self._mgr.data["rooms"] if r["id"] == self._room), None)
+        return f"{(rd or {}).get('name') or self._room} {self._kind}"
 
     def _data(self):
         rd = next((r for r in self._mgr.data["rooms"] if r["id"] == self._room), None)

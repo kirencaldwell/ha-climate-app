@@ -4,7 +4,7 @@
   {
    "id": "reg-bedroom-1-register",
    "kind": "register",
-   "name": "Bedroom 1 register",
+   "name": "Sam's Office register",
    "floor": 2,
    "x": 476.0,
    "y": 252.9,
@@ -48,7 +48,7 @@
   {
    "id": "reg-bedroom-2-register",
    "kind": "register",
-   "name": "Bedroom 2 register",
+   "name": "Guest Room register",
    "floor": 2,
    "x": 477.5,
    "y": 437.0,
@@ -81,7 +81,7 @@
   {
    "id": "doo-bedroom-1-door",
    "kind": "door",
-   "name": "Bedroom 1 door",
+   "name": "Sam's Office door",
    "floor": 2,
    "x": 632.0,
    "y": 321.0,
@@ -92,7 +92,7 @@
   {
    "id": "doo-bedroom-2-door",
    "kind": "door",
-   "name": "Bedroom 2 door",
+   "name": "Guest Room door",
    "floor": 2,
    "x": 631.0,
    "y": 404.3,
@@ -136,7 +136,7 @@
   {
    "id": "doo-bedroom-3-door",
    "kind": "door",
-   "name": "Bedroom 3 door",
+   "name": "Davis's Room door",
    "floor": 3,
    "x": 1059.0,
    "y": 382.5,

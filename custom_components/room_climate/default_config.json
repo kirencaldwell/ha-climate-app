@@ -17,7 +17,7 @@
     {
       "id": "minisplit_2",
       "entity": "climate.bedroom",
-      "name": "Bedroom 3 minisplit"
+      "name": "Davis's Room minisplit"
     }
   ],
   "rooms": [
@@ -82,7 +82,7 @@
     },
     {
       "id": "bedroom_1",
-      "name": "Bedroom 1",
+      "name": "Sam's Office",
       "sensor": "sensor.bedroom_1_temperature",
       "priority": 3,
       "default_temp": 67,
@@ -97,7 +97,7 @@
     },
     {
       "id": "bedroom_2",
-      "name": "Bedroom 2",
+      "name": "Guest Room",
       "sensor": "sensor.bedroom_2_temperature",
       "priority": 3,
       "default_temp": 67,
@@ -169,7 +169,7 @@
     },
     {
       "id": "bedroom_3",
-      "name": "Bedroom 3",
+      "name": "Davis's Room",
       "sensor": "sensor.bedroom_3_temperature",
       "priority": 3,
       "default_temp": 67,
