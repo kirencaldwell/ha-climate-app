@@ -112,6 +112,8 @@ def plan(m: hm.HouseModel, rooms: list, units: list, temps: dict, now: datetime,
 
     def zone_target(mine, k) -> float:
         wsum = sum(tw[r.id][k][1] for r in mine)
+        if wsum <= 0:   # every room it serves is "don't care" now: their plain average
+            return sum(tw[r.id][k][0] for r in mine) / len(mine) - settings.aim_offset
         return sum(tw[r.id][k][0] * tw[r.id][k][1] for r in mine) / wsum - settings.aim_offset
 
     def base_setpoint(u, a, b) -> float:
