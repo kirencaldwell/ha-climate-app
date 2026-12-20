@@ -1057,3 +1057,23 @@ def test_no_cooling_on_a_cold_night_unless_a_cared_room_is_far_over():
     assert core.cool_allowed(45.0, rooms, {"primary_bedroom": 71.5, "bedroom_3": 65.3}, now, s)       # 4.5 F over
     assert core.cool_allowed(75.0, rooms, {"primary_bedroom": 68.9}, now, s)                          # warm out
     assert core.cool_allowed(None, rooms, {"primary_bedroom": 68.9}, now, s)                          # no reading
+
+
+def test_fan_hold_map_and_prior():
+    s = core.Settings(fan_hold="minisplit_2:quiet, bad, :x", fan_hold_prior=0.4)
+    assert core.fan_hold_map(s) == {"minisplit_2": "quiet"}
+    import model as hm_
+    m = hm_.HouseModel({}, {"minisplit_2": hm_.UnitModel(), "air_handler": hm_.UnitModel()})
+    core.apply_fan_priors(m, s)
+    assert m.units["minisplit_2"].fan_scale == {"quiet": 0.4} and m.units["air_handler"].fan_scale == {}
+    m.units["minisplit_2"].fan_scale = {"quiet": 0.55}       # a fitted value is kept
+    core.apply_fan_priors(m, s)
+    assert m.units["minisplit_2"].fan_scale == {"quiet": 0.55}
+
+
+def test_steady_center_frac():
+    import model as hm_
+    um = hm_.UnitModel(start=0.44, stop=2.24, coast=0.18)
+    assert abs(core.steady_center(um, core.Settings()) - 0.99) < 1e-9
+    assert abs(core.steady_center(um, core.Settings(steady_center_frac=0.5)) - 0.495) < 1e-9
+    assert core.steady_center(hm_.UnitModel(), core.Settings()) is None   # no fitted band

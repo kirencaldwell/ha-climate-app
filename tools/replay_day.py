@@ -71,6 +71,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", default=MODEL, help="house model JSON (default: the live one)")
     ap.add_argument("--runs", default="follow,new", help="which simulated runs")
+    ap.add_argument("--set", action="append", default=[], help="override a setting for the simulated runs: name=JSON value")
     a = ap.parse_args()
     code = os.path.abspath(os.path.expanduser(a.code))
     sys.path.insert(0, os.path.join(code, "tools"))
@@ -83,6 +84,9 @@ def main():
 
     g = comfort_fix.call({"type": "room_climate/get"})[0]
     cfg = {"settings": g.get("settings") or {}, "rooms": g["rooms"], "units": g["units"]}
+    for kv in a.set:
+        k, v = kv.split("=", 1)
+        cfg["settings"][k] = json.loads(v)
     L = lh.Log(lh.load_days(DATA))
     m = hm.HouseModel.from_dict(json.load(open(a.model)))
     tz = L.t0.tzinfo
@@ -97,7 +101,7 @@ def main():
     except OSError:
         ver = "?"
     out = {"made": datetime.now().astimezone().isoformat(), "start": start.isoformat(), "end": end.isoformat(), "code": ver,
-           "code_path": code, "model_fitted": m.fitted if hasattr(m, "fitted") else None,
+           "code_path": code, "set": a.set, "model_fitted": m.fitted if hasattr(m, "fitted") else None,
            "rooms": [{"id": r["id"], "name": r.get("name"), "unit": r.get("unit")} for r in g["rooms"]],
            "units": [{"id": u["id"], "name": u.get("name")} for u in g["units"]]}
     rows = []

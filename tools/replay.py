@@ -134,6 +134,11 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
     from zoneinfo import ZoneInfo
     start = start.astimezone(ZoneInfo("America/Los_Angeles"))   # the house's clock (the log's first days may be in PDT)
     settings = core.settings_from(cfg.get("settings"))
+    if hasattr(core, "apply_fan_priors"):   # a held fan's prior share of auto, as the live planner applies it
+        import copy as _copy
+        m = _copy.deepcopy(m)
+        core.apply_fan_priors(m, settings)
+    held_fans = core.fan_hold_map(settings) if hasattr(core, "fan_hold_map") else {}
     rooms, units = rooms_units(cfg, m)
     weather = LogWeather(L)
     i0 = int((start - L.t0).total_seconds() // 60)
@@ -239,7 +244,8 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
                     gentle = u.id in [x.strip() for x in (getattr(settings, "steady_units", "") or "").split(",") if x.strip()]
                     if hasattr(core, "steady_model"):
                         um = m.units.get(u.id)
-                        center = ((um.stop + um.coast - um.start) / 2) if (um is not None and getattr(um, "coast", 0) > 0) else None
+                        center = (core.steady_center(um, settings) if hasattr(core, "steady_center") else
+                                  ((um.stop + um.coast - um.start) / 2) if (um is not None and getattr(um, "coast", 0) > 0) else None)
                         try:
                             cmd, changed, _ = core.steady_model(cmd, thermo_sp, sent.get(u.id), ut, now, settings, gentle, center=center)
                         except TypeError:   # an older controller (no band centre)
@@ -249,7 +255,9 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
                     out, why = guard.apply(u, cmd, running[u.id], rooms, temps, now, settings)
                     held += why is not None
                     sim.command(u.id, out.mode, out.setpoint)
-                    if p.fans.get(u.id):
+                    if held_fans.get(u.id):   # the live pipeline holds this unit's fan (fan_hold)
+                        sim.set_fan(u.id, held_fans[u.id])
+                    elif p.fans.get(u.id):
                         sim.set_fan(u.id, p.fans[u.id])
         sim.advance(1)
     short = lambda v, lim: sum(1 for x in v if x < lim)

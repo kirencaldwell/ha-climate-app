@@ -104,6 +104,14 @@ class Settings:
     # The planner's actuator is each unit's setpoint (target + an offset it chooses), in the hvac mode WE set (heat or cool): the
     # units' own AUTO mode did not switch between heating and cooling in the 11-12 experiment, so the mode is ours to set.
     unit_fan_auto: bool = True  # units under model control keep their fan on "auto": the unit scales it with how hard it is working
+    # Units under model control held on a fixed fan instead of auto ("unit:fan,..."): an oversized unit in a small room on
+    # quiet makes one long gentle run instead of a short full blast (12-20 test on minisplit_2: a 36 min run, the room up
+    # ~5 F/h, against ~10-15 F/h and 13 min runs on auto).
+    fan_hold: str = ""
+    fan_hold_prior: float = 0.4  # a held fan's output as a share of auto's until the nightly fit has learned it (12-20 test)
+    # Share of the unit's thermostat band centre the gentle cap takes off the setpoint (1: the whole centre, as fitted on
+    # auto-fan runs; a quiet fan overshoots less, so less is needed).
+    steady_center_frac: float = 1.0
     setpoint_actuator: bool = True
     model_predictor: str = "learned"  # what the joint planner predicts with: "learned" (learned.py, when its file is loaded) or "physics"
     auto_hvac: bool = False  # send hvac mode "auto" instead of heat/cool with the setpoint (it will not switch modes for us)
@@ -630,6 +638,35 @@ def stabilize(cmd: Command, prev: Optional[tuple[Command, datetime]], now: datet
         return Command(cmd.mode, pcmd.setpoint, f"{cmd.reason} (holding {pcmd.setpoint:g}°: recently changed)",
                        cmd.active, cmd.raw), False
     return cmd, True
+
+
+def fan_hold_map(settings: Settings) -> dict:
+    """settings.fan_hold as unit id -> fan mode."""
+    out = {}
+    for part in (settings.fan_hold or "").split(","):
+        if ":" in part:
+            u, f = (x.strip() for x in part.split(":", 1))
+            if u and f:
+                out[u] = f
+    return out
+
+
+def apply_fan_priors(m, settings: Settings) -> None:
+    """Give a held fan (fan_hold) a share of auto's output in the model until the nightly fit has learned it from data.
+    In place; a fitted value is never overwritten."""
+    for uid, fan in fan_hold_map(settings).items():
+        u = m.units.get(uid) if m is not None else None
+        if u is not None and fan not in u.fan_scale and fan != "auto":
+            u.fan_scale = {**u.fan_scale, fan: settings.fan_hold_prior}
+
+
+def steady_center(um, settings: Settings) -> Optional[float]:
+    """Where a steady setpoint really settles, past the setpoint (F), for steady_model's `center`: the middle of the band
+    the unit's own thermostat swings the room in (fitted start/stop/coast), scaled by steady_center_frac; None without a
+    fitted band."""
+    if um is None or getattr(um, "coast", 0) <= 0:
+        return None
+    return (um.stop + um.coast - um.start) / 2 * settings.steady_center_frac
 
 
 def steady_model(cmd: Command, thermo_sp: Optional[float], prev: Optional[tuple[Command, datetime]],

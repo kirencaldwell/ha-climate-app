@@ -1016,7 +1016,12 @@ class Manager:
                 reason = "model: " + ((self.shadow.live_reason if settings.model_planner == "joint" else None)
                                       or (self.shadow.plan.reason if self.shadow.plan else ""))
                 cur_ = self.hass.states.get(u.entity)
-                if (settings.unit_fan_auto and settings.setpoint_actuator and cur_ is not None and cur_.state not in BAD_STATES
+                held_fan = core.fan_hold_map(settings).get(u.id)
+                if (held_fan and cur_ is not None and cur_.state not in BAD_STATES and cur_.attributes.get("fan_mode") != held_fan
+                        and held_fan in (cur_.attributes.get("fan_modes") or [])):
+                    _LOGGER.info("SEND %s fan_mode %s -> %s (fan_hold)", u.entity, cur_.attributes.get("fan_mode"), held_fan)
+                    await self._call(u, SERVICE_SET_FAN_MODE, {ATTR_FAN_MODE: held_fan})
+                elif (not held_fan and settings.unit_fan_auto and settings.setpoint_actuator and cur_ is not None and cur_.state not in BAD_STATES
                         and cur_.attributes.get("fan_mode") not in (None, "auto") and "auto" in (cur_.attributes.get("fan_modes") or [])):
                     # we no longer command fan speeds (the unit holds a setpoint itself): leave it on auto so it modulates the fan too
                     _LOGGER.info("SEND %s fan_mode %s -> auto (the setpoint actuator leaves the fan to the unit)", u.entity, cur_.attributes.get("fan_mode"))
@@ -1064,7 +1069,7 @@ class Manager:
             elif ctl == MODEL:
                 gentle = u.id in [x.strip() for x in (settings.steady_units or "").split(",") if x.strip()]
                 um = (self.shadow.model.units.get(u.id) if self.shadow.model is not None else None)
-                center = ((um.stop + um.coast - um.start) / 2) if (um is not None and um.coast > 0) else None
+                center = core.steady_center(um, settings)
                 cmd, changed, why = core.steady_model(c, thermo_sp, sent.get(u.id), self._unit_temp(u.entity), now, settings,
                                                       gentle, bypass=u.id in self.manual_at, center=center)
                 if why and why != (self.steady_why.get(u.id) or ""):
