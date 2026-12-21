@@ -112,6 +112,10 @@ class Settings:
     # Share of the unit's thermostat band centre the gentle cap takes off the setpoint (1: the whole centre, as fitted on
     # auto-fan runs; a quiet fan overshoots less, so less is needed).
     steady_center_frac: float = 1.0
+    # Scale a room's fitted leak term (heat through its idle unit from the shared compressor), "room:factor,...": the fit
+    # overstates it for bedroom_3 (7.0 F/h; 4.5 forecasts better on Dec 7-13 and 14-20, 2 h error 1.46 -> 1.36 F), which
+    # made the planner count on heat that didn't come and leave the room cold.
+    leak_room_scale: str = ""
     setpoint_actuator: bool = True
     model_predictor: str = "learned"  # what the joint planner predicts with: "learned" (learned.py, when its file is loaded) or "physics"
     auto_hvac: bool = False  # send hvac mode "auto" instead of heat/cool with the setpoint (it will not switch modes for us)
@@ -658,6 +662,28 @@ def apply_fan_priors(m, settings: Settings) -> None:
         u = m.units.get(uid) if m is not None else None
         if u is not None and fan not in u.fan_scale and fan != "auto":
             u.fan_scale = {**u.fan_scale, fan: settings.fan_hold_prior}
+
+
+def apply_leak_scale(m, settings: Settings) -> None:
+    """Scale rooms' fitted leak terms by leak_room_scale. In place and idempotent: the fitted values are kept on the model
+    (m._leak_fitted) and the scale is always applied to them, so applying again, or after a settings change, never compounds."""
+    if m is None:
+        return
+    fitted = getattr(m, "_leak_fitted", None)
+    if fitted is None:
+        fitted = {rid: dict(r.leak) for rid, r in m.rooms.items()}
+        m._leak_fitted = fitted
+    scale = {}
+    for part in (settings.leak_room_scale or "").split(","):
+        if ":" in part:
+            rid, f = (x.strip() for x in part.split(":", 1))
+            try:
+                scale[rid] = float(f)
+            except ValueError:
+                pass
+    for rid, r in m.rooms.items():
+        k = scale.get(rid, 1.0)
+        r.leak = {u: v * k for u, v in fitted.get(rid, {}).items()}
 
 
 def steady_center(um, settings: Settings) -> Optional[float]:

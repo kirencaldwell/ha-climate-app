@@ -138,6 +138,8 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
         import copy as _copy
         m = _copy.deepcopy(m)
         core.apply_fan_priors(m, settings)
+        if hasattr(core, "apply_leak_scale"):
+            core.apply_leak_scale(m, settings)
     held_fans = core.fan_hold_map(settings) if hasattr(core, "fan_hold_map") else {}
     rooms, units = rooms_units(cfg, m)
     weather = LogWeather(L)

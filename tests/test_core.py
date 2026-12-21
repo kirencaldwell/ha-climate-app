@@ -1077,3 +1077,14 @@ def test_steady_center_frac():
     assert abs(core.steady_center(um, core.Settings()) - 0.99) < 1e-9
     assert abs(core.steady_center(um, core.Settings(steady_center_frac=0.5)) - 0.495) < 1e-9
     assert core.steady_center(hm_.UnitModel(), core.Settings()) is None   # no fitted band
+
+
+def test_leak_scale_is_idempotent_and_reversible():
+    import model as hm_
+    m = hm_.HouseModel({"bedroom_3": hm_.RoomModel(leak={"minisplit_2": 7.0}), "kitchen": hm_.RoomModel(leak={"air_handler": 1.0})}, {})
+    s = core.Settings(leak_room_scale="bedroom_3:0.64")
+    core.apply_leak_scale(m, s)
+    core.apply_leak_scale(m, s)       # again: no compounding
+    assert abs(m.rooms["bedroom_3"].leak["minisplit_2"] - 4.48) < 1e-9 and m.rooms["kitchen"].leak == {"air_handler": 1.0}
+    core.apply_leak_scale(m, core.Settings())   # setting cleared: the fitted value again
+    assert m.rooms["bedroom_3"].leak["minisplit_2"] == 7.0

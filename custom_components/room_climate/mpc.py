@@ -649,6 +649,7 @@ class ShadowPlanner:
             return
         self.next_plan = now + self.plan_every
         core.apply_fan_priors(self.model, settings)
+        core.apply_leak_scale(self.model, settings)
         mode_r = getattr(settings, "residual_mode", "shadow")
         self.residual_on = mode_r == "on" and self.residual is not None
         if self.residual is not None and mode_r != "off":
