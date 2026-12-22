@@ -10,6 +10,12 @@ import coupled  # noqa: E402
 import fit  # noqa: E402
 import model as hm  # noqa: E402
 
+# The simulated house's controller as these tests' data was designed with. The fit is what's under test: later tuning
+# of the controller's defaults changes what the simulated week contains (how often the compressor starts, whether it
+# ever cools) and silently broke two of them: switch_acc 1.5 -> 5 and band_by_weight (10-24) left too few compressor
+# starts for the start-up pulse to show; the cold-weather cool block (v0.46.3) left a 55 F week with no cooling.
+SIM_CONTROLLER = {"switch_acc": 1.5, "band_by_weight": False, "cool_min_outdoor_f": None}
+
 
 def test_fit_recovers_the_simulated_house():
     truth = coupled.the_house()
@@ -17,9 +23,10 @@ def test_fit_recovers_the_simulated_house():
         ("kitchen", "air_handler"), ("living_room", "air_handler"), ("dining_area", "air_handler"),
         ("bedroom_1", "air_handler"), ("bedroom_2", "air_handler"),
         ("primary_bedroom", "minisplit_1"), ("bedroom_3", "minisplit_2"))],
-        "units": [{"id": u} for u in truth.units], "settings": {"floor": 63.0}}
+        "units": [{"id": u} for u in truth.units], "settings": {"floor": 63.0, **SIM_CONTROLLER}}
     rooms, units = coupled.rooms_units_from_config(cfg, truth)
     s = coupled.settings_from_config(cfg)
+    assert all(getattr(s, k) == v for k, v in SIM_CONTROLLER.items())
     start = datetime(2026, 10, 16)
     log = []
     coupled.run(truth, rooms, units, coupled.HeuristicController(rooms, units, s), start, 7,
@@ -203,9 +210,10 @@ def test_start_up_pulse_is_recovered_and_absent_when_there_is_none():
         ("kitchen", "air_handler"), ("living_room", "air_handler"), ("dining_area", "air_handler"),
         ("bedroom_1", "air_handler"), ("bedroom_2", "air_handler"),
         ("primary_bedroom", "minisplit_1"), ("bedroom_3", "minisplit_2"))],
-        "units": [{"id": u} for u in truth.units], "settings": {"floor": 63.0}}
+        "units": [{"id": u} for u in truth.units], "settings": {"floor": 63.0, **SIM_CONTROLLER}}
     rooms, units = coupled.rooms_units_from_config(cfg, truth)
     s = coupled.settings_from_config(cfg)
+    assert all(getattr(s, k) == v for k, v in SIM_CONTROLLER.items())
     start = datetime(2026, 10, 16)
     log = []
     coupled.run(truth, rooms, units, coupled.HeuristicController(rooms, units, s), start, 7,
