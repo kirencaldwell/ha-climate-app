@@ -35,10 +35,14 @@ SUNK = ("h", "e", "s", "w")
 UNIT_EXTRA = {"air_handler": "living_room_air_handler", "minisplit_1": "master_bedroom_master_bedroom_serin", "minisplit_2": "bedroom"}
 
 
-def load_days(path):
+def load_days(path, since=None, until=None):
+    """Day -> rows of the minute log; `since` / `until` ("YYYY-MM-DD", inclusive) load only those days (memory: the
+    whole log as arrays is ~2 GB a process)."""
     days = {}
     for f in sorted(glob.glob(os.path.join(path, "*.jsonl*"))):
         day = os.path.basename(f).split(".")[0]
+        if (since and day < since) or (until and day > until):
+            continue
         opener = gzip.open if f.endswith(".gz") else open
         rows = []
         try:

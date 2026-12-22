@@ -27,6 +27,14 @@ except ImportError:  # offline
     import model as hm  # type: ignore
 
 
+def _particles():
+    try:
+        from . import particles
+    except ImportError:  # offline
+        import particles  # type: ignore
+    return particles
+
+
 def _mean(xs):
     v = [x for x in xs if x is not None]
     return sum(v) / len(v) if v else None
@@ -377,7 +385,8 @@ def mass_series(v: list, tau_h: float) -> list:
 
 def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: dict, Lk: dict, end: int,
                  horizon: int = OE_HORIZON_MIN, step: int = OE_STEP_MIN, every: int = OE_EVERY_MIN,
-                 iters: int = OE_ITERS, tau_h: float = 0.0, Pk: list = None, pulse_tau_min: float = 0.0):
+                 iters: int = OE_ITERS, tau_h: float = 0.0, Pk: list = None, pulse_tau_min: float = 0.0,
+                 want_cov: bool = False):
     """Refine one room's parameters (from the slope fit) so that its simulated paths match its readings.
 
     From every `every` minutes of its training part (before `end`), the room is simulated `horizon` minutes ahead the
@@ -507,6 +516,9 @@ def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: 
             if mu > 1e4:
                 break
     q = dict(zip(names, th))
+    unc = None
+    if want_cov:
+        unc = path_cov(names, th, H, prior, c, cnt, bias_i)
     new = hm.RoomModel(loss=round(q["loss"], 4), solar=round(q["solar"], 3), bias=round(q["bias"], 3),
                        sun_dir={k: round(q[f"sun:{k}"], 3) for k in hm.WALLS},
                        heat={u: round(q[f"h:{u}"], 3) for u in us}, cool={u: round(q[f"k:{u}"], 3) for u in us},
@@ -515,7 +527,54 @@ def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: 
                        leak_pulse=round(q.get("pulse", 0.0), 3),
                        leak_pulse_tau_h=round(pulse_tau_min / 60, 5) if q.get("pulse", 0.0) > 0 else 0.0)
     return new, {"paths": len(segs), "iters": it, "path_rmse_slope_fit_F": round((c0 / cnt) ** 0.5, 2),
-                 "path_rmse_F": round((c / cnt) ** 0.5, 2), "sse": c}
+                 "path_rmse_F": round((c / cnt) ** 0.5, 2), "sse": c, **({"unc": unc} if unc else {})}
+
+
+def _inv(A: list) -> list:
+    """Inverse of a small dense matrix (Gauss-Jordan, partial pivoting); None if singular."""
+    n = len(A)
+    M = [list(map(float, row)) + [1.0 if i == j else 0.0 for j in range(n)] for i, row in enumerate(A)]
+    for c in range(n):
+        p = max(range(c, n), key=lambda r: abs(M[r][c]))
+        if abs(M[p][c]) < 1e-15:
+            return None
+        M[c], M[p] = M[p], M[c]
+        d = M[c][c]
+        M[c] = [v / d for v in M[c]]
+        for r in range(n):
+            if r != c and M[r][c]:
+                f = M[r][c]
+                M[r] = [a - f * b for a, b in zip(M[r], M[c])]
+    return [row[n:] for row in M]
+
+
+def path_cov(names, th, H, prior, sse, cnt, bias_i) -> dict:
+    """How sure the path fit is of a room's parameters: the Laplace approximation s^2 (J'J + prior)^-1 at the fit, s^2
+    the paths' mean squared miss. Parameters pinned at their bound of 0 (and not pushing to leave it) count as known:
+    they get no spread. The paths overlap and their misses are correlated, so this is too narrow as it stands: how much
+    to widen it is measured on held-out data (tools/uncertainty_lab.py), not assumed. -> {"names", "theta", "cov", "s2",
+    "n"} (cov over every name, zeros for the pinned)."""
+    p = len(names)
+    free = [j for j in range(p) if j == bias_i or th[j] > 1e-9]
+    if not free or cnt <= p:
+        return None
+    s2 = sse / max(1, cnt - p)
+    inv = _inv([[H[i][j] + (prior[i] if i == j else 0.0) for j in free] for i in free])
+    if inv is None:
+        return None
+    cov = [[0.0] * p for _ in range(p)]
+    for a, i in enumerate(free):
+        for b, j in enumerate(free):
+            cov[i][j] = s2 * inv[a][b]
+    return {"names": list(names), "theta": [float(v) for v in th], "cov": cov, "s2": s2, "n": cnt}
+
+
+def room_uncertainty(rid: str, rm: hm.RoomModel, T, out, sun, Ye, Lk, end, comp_on) -> dict:
+    """path_cov at a room's final fitted parameters (mass and start-up pulse as chosen), from its training paths."""
+    Pk = pulse_shapes(comp_on, rm.leak_pulse_tau_h * 60) if rm.leak_pulse and rm.leak_pulse_tau_h > 0 else None
+    _, rep = refine_paths(rid, rm, T, out, sun, Ye, Lk, end, iters=0, tau_h=rm.mass_tau_h if rm.mass_k else 0.0,
+                          Pk=Pk, pulse_tau_min=rm.leak_pulse_tau_h * 60, want_cov=True)
+    return rep.get("unc")
 
 
 def choose_pulse(m: hm.HouseModel, rid: str, ts, T, out, sun, Y, splits, L, comp_on):
@@ -580,7 +639,7 @@ def refine_mass(rid: str, rm: hm.RoomModel, *args, **kw):
 
 
 def fit(rows: list, layout: dict, window: int = 30, stride: int = 10, holdout: float = 0.25, lam: float = 1e-3,
-        paths: bool = True, mass: bool = True, pulse: bool = True):
+        paths: bool = True, mass: bool = True, pulse: bool = True, uncertainty: bool = True):
     """-> (HouseModel, report). layout: {"rooms": {id: {"units": [...], "neighbors": [...]}},
     "units": {id: {"sensor_rooms": [...] (optional: detected when missing), "zone": [...]}}}"""
     rooms, units = list(layout["rooms"]), list(layout["units"])
@@ -770,6 +829,17 @@ def fit(rows: list, layout: dict, window: int = 30, stride: int = 10, holdout: f
                 report[r]["pulse"] = {"dropped": f"held-out {with_p} vs {without} without it"}
         report["holdout"] = validate(m, ts, T, out, sun, Yv, sp_v, Lk, comp_on=comp_on)
     report["split"] = ts[split].isoformat() if 0 <= split < n else None  # trained before this, tested after
+    # How sure each room's parameters are (for the model's scenarios: model.sample).
+    unc = {}
+    if paths and uncertainty:
+        for rid, rm_ in m.rooms.items():
+            try:
+                u_ = room_uncertainty(rid, rm_, T, out, sun, Yv, Lk, splits[rid], comp_on)
+            except Exception as e:  # never lose a fit over its error bars
+                report.setdefault(rid, {})["unc_error"] = str(e) if isinstance(report.get(rid), dict) else None
+                u_ = None
+            if u_:
+                unc[rid] = u_
     # Every room with enough held-out checks must beat "nothing changes"; at least one must have been checked. A room
     # whose sensor only just started may have none yet: the live accuracy gate (mpc.readiness) still covers it.
     hold = [v for v in report["holdout"].values() if v["n"] >= 5]
@@ -778,7 +848,15 @@ def fit(rows: list, layout: dict, window: int = 30, stride: int = 10, holdout: f
         for v in hold)
     m.meta = {"fitted": datetime.now().astimezone().isoformat(timespec="seconds"), "usable": usable, "rows": n,
               "window_min": window, "from": ts[0].isoformat() if ts else None,
-              "to": ts[-1].isoformat() if ts else None, "report": report}
+              "to": ts[-1].isoformat() if ts else None, "report": report, **({"uncertainty": unc} if unc else {})}
+    if unc:
+        # each room's unmeasured disturbance (doors, people) as a wandering process, for the planner's scenarios
+        try:
+            dists = _particles().fit_dists(m, rows)
+            if dists:
+                m.meta["disturbance"] = dists
+        except Exception as e:  # noqa: BLE001 - never lose a fit over it
+            report["disturbance_error"] = f"{type(e).__name__}: {e}"
     return m, report
 
 

@@ -399,3 +399,69 @@ def rollout(m: HouseModel, temps: dict, mode, setpoints: dict, running: dict, ou
         traj.append(temps)
         outs.append(acc)
     return traj, outs, run
+
+
+LOG_SD_MAX = 1.0  # widest log spread a sampled parameter gets (x e^+-1 at one sigma)
+
+
+def _set_param(r: RoomModel, name: str, v: float):
+    """Write one path-fit parameter (fit.refine_paths' names) into a room model."""
+    if name in ("loss", "solar", "bias"):
+        setattr(r, name, v)
+    elif name == "mass":
+        r.mass_k = v
+    elif name == "pulse":
+        r.leak_pulse = v
+    else:
+        kind, key = name.split(":", 1)
+        {"c": r.coupling, "sun": r.sun_dir, "h": r.heat, "k": r.cool, "l": r.leak}[kind][key] = v
+
+
+def _chol(A: list) -> list:
+    """Lower Cholesky factor of a symmetric positive semi-definite matrix (tiny negative pivots clipped to 0)."""
+    n = len(A)
+    Lm = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1):
+            s = A[i][j] - sum(Lm[i][k] * Lm[j][k] for k in range(j))
+            if i == j:
+                Lm[i][i] = math.sqrt(s) if s > 0 else 0.0
+            else:
+                Lm[i][j] = s / Lm[j][j] if Lm[j][j] > 0 else 0.0
+    return Lm
+
+
+def sample(m: HouseModel, rng, inflate=1.0, rooms=None) -> HouseModel:
+    """One plausible house: every room's path-fit parameters drawn from the fit's uncertainty (meta["uncertainty"],
+    fit.path_cov), the covariance widened by `inflate` (a variance factor; or room id -> factor, missing rooms 1).
+    Parameters that can't go negative are drawn log-normally around the fitted value (median = fit, log spread =
+    spread / value, at most LOG_SD_MAX): clipping a normal draw at 0 would push small ones up on average. bias is
+    drawn normally. Correlations between a room's parameters are kept (one correlated draw, then each mapped).
+    Parameters pinned at 0 by the fit stay 0. Rooms without an uncertainty (or not in `rooms`) keep their fitted
+    values. `rng`: a random.Random. The model itself is not changed."""
+    import copy
+    s = copy.deepcopy(m)
+    unc = (m.meta or {}).get("uncertainty") or {}
+    for rid, u in unc.items():
+        if rid not in s.rooms or (rooms is not None and rid not in rooms):
+            continue
+        f = inflate.get(rid, 1.0) if isinstance(inflate, dict) else inflate
+        names, th, cov = u["names"], u["theta"], u["cov"]
+        sd = [math.sqrt(max(cov[i][i], 0.0) * f) for i in range(len(names))]
+        corr = [[(cov[i][j] * f / (sd[i] * sd[j])) if sd[i] > 0 and sd[j] > 0 else (1.0 if i == j else 0.0)
+                 for j in range(len(names))] for i in range(len(names))]
+        Lm = _chol(corr)
+        z0 = [rng.gauss(0.0, 1.0) for _ in names]
+        z = [sum(Lm[i][k] * z0[k] for k in range(i + 1)) for i in range(len(names))]
+        r = s.rooms[rid]
+        for i, nm in enumerate(names):
+            if sd[i] <= 0:
+                continue
+            if nm == "bias":
+                v = th[i] + sd[i] * z[i]
+            elif th[i] > 1e-9:
+                v = th[i] * math.exp(min(LOG_SD_MAX, sd[i] / th[i]) * z[i])
+            else:
+                continue
+            _set_param(r, nm, v)
+    return s
