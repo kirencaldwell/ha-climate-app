@@ -568,12 +568,14 @@ class Manager:
         bt_path = self.hass.config.path(BACKTEST_FILE)
         recent = (dt_util.now() - timedelta(hours=HISTORY_H)).isoformat()
         t0 = time.monotonic()
+        scen_on = core.settings_from(self.data.get("settings")).scenarios > 0
 
         def work():
             rows = list(datalog.read_rows(logdir, since)) if os.path.isdir(logdir) else []
             if len(rows) < 600:
                 raise ValueError(f"only {len(rows)} minutes of log so far (need 600)")
-            m, rep = fit.fit(rows, layout)
+            # the parameter spread and disturbance fits (particles.py) only feed scenario planning: skip them while it's off
+            m, rep = fit.fit(rows, layout, uncertainty=scen_on)
             tmp = model_path + ".tmp"
             with open(tmp, "w") as f:
                 json.dump(m.to_dict(), f, indent=1)

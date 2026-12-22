@@ -126,20 +126,28 @@ def prewarm(sh, L, i0, rooms, units, weather):
         sh.observe(t, temps, actual, weather.outdoor(t), weather.sun(t))
 
 
-def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True, trace_every=0, follow=False):
+def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True, trace_every=0, follow=False,
+              truth=None, scen=None, settings_over=None, plant_dist=None, plant_wake=None):
     """One closed-loop night. lm: a learned.LearnedHouse to plan with (None: the thermal model). -> metrics dict.
     trace_every (min): also return "trace": every that many minutes, each room's simulated temperature and target and each
     unit's mode / setpoint / running. follow: don't plan; command the simulated units exactly as the log says the real ones
-    were (the same simulated house under what really happened: the fair baseline for a new controller)."""
+    were (the same simulated house under what really happened: the fair baseline for a new controller).
+    truth: a different house to play the real one (default: m, the planner's own model). scen: a particles.ScenarioSource
+    built on m: the planner scores plans by expected cost over its scenarios. settings_over: settings to change for this
+    run (dict). plant_dist: the simulated house's unmeasured disturbance (coupled.CoupledSim.dist)."""
     from zoneinfo import ZoneInfo
     start = start.astimezone(ZoneInfo("America/Los_Angeles"))   # the house's clock (the log's first days may be in PDT)
+    import dataclasses as _dc
     settings = core.settings_from(cfg.get("settings"))
+    if settings_over:
+        settings = _dc.replace(settings, **settings_over)
     if hasattr(core, "apply_fan_priors"):   # a held fan's prior share of auto, as the live planner applies it
         import copy as _copy
         m = _copy.deepcopy(m)
         core.apply_fan_priors(m, settings)
         if hasattr(core, "apply_leak_scale"):
             core.apply_leak_scale(m, settings)
+    plant = truth if truth is not None else m   # (the planner's model as corrected above, when it plays the house too)
     held_fans = core.fan_hold_map(settings) if hasattr(core, "fan_hold_map") else {}
     rooms, units = rooms_units(cfg, m)
     weather = LogWeather(L)
@@ -148,7 +156,11 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
     temps0 = {r: float(L.T[i0, k]) for k, r in enumerate(L.rooms) if r in m.rooms and L.T[i0, k] == L.T[i0, k]}
     for r in m.rooms:
         temps0.setdefault(r, float(np.nanmean(L.T[i0, :nr])))
-    sim = coupled.CoupledSim(m, start, weather, temps=temps0, seed=seed)
+    sim = coupled.CoupledSim(plant, start, weather, temps=temps0, seed=seed)
+    if plant_dist:
+        sim.dist = plant_dist
+    if plant_wake:   # the simulated units start up on waking, like the real ones (coupled.CoupledSim.wake)
+        sim.wake = plant_wake
     for j, u in enumerate(L.units):
         if u in sim.mode:
             md = int(L.mode[i0, j])
@@ -159,7 +171,15 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
     sh.learned = lm
     prewarm(sh, L, i0, rooms, units, weather)
     planner, house, guard = joint.JointPlanner(), core.HouseState("heat" if (L.mode[i0] == 0).any() else "off", start - timedelta(hours=6)), Guard()
-    next_plan, plans, plan_s, fails, held = start, 0, 0.0, 0, 0
+    js = planner.js   # the costs the live planner takes from the settings each plan (mpc._joint_plan)
+    for a_, b_ in (("unit_start_cost", "joint_unit_start_cost"), ("compressor_start_cost", "joint_compressor_start_cost"),
+                   ("hold_class_cost", "joint_hold_class_cost"), ("hold_detail_cost", "joint_hold_detail_cost"), ("wake_start_prob", "joint_wake_start_prob"),
+                   ("setpoint_actuator", "setpoint_actuator")):
+        if hasattr(settings, b_):
+            setattr(js, a_, getattr(settings, b_))
+    if scen is not None:
+        js.risk_weight = getattr(settings, "scenario_risk", 0.0)
+    next_plan, plans, plan_s, fails, held, wakes = start, 0, 0.0, 0, 0, 0
     starts = {u.id: 0 for u in units}
     runs = {u.id: [] for u in units}; rests = {u.id: [] for u in units}
     since_change = {u.id: None for u in units}
@@ -184,6 +204,9 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
                          "fan": sim.fan[u.id], "power": 1000.0 * abs(sim.output[u.id]) if running[u.id] else 0.0,
                          "freq": 60.0 * abs(sim.output[u.id]) if running[u.id] else 0.0} for u in units}
         sh.observe(now, temps, actual, weather.outdoor(now), weather.sun(now))
+        if scen is not None:
+            scen.observe(now, temps, {u.id: sim.mode[u.id] for u in units}, {u.id: sim.sp[u.id] for u in units},
+                         running, {u.id: sim.fan[u.id] for u in units}, weather.outdoor(now), weather.sun(now))
         for u in units:
             guard.track(u.id, running[u.id], now)
             if running[u.id] != was_running[u.id]:
@@ -213,6 +236,8 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
                       unit_temps={u.id: sim.unit_temp(u.id) for u in units})
             if lm is not None:
                 kw["learned"] = (lm, sh.learned_state(now, temps, actual, weather.outdoor, weather.sun))
+            if scen is not None:
+                kw["scenarios"] = scen.scenarios()
             t0 = time.perf_counter()
             try:
                 p = planner.plan(m, rooms, units, temps, now, house, running, weather.outdoor, weather.sun, settings, **kw)
@@ -256,6 +281,7 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
                             sent[u.id] = (cmd, now)
                     out, why = guard.apply(u, cmd, running[u.id], rooms, temps, now, settings)
                     held += why is not None
+                    wakes += sim.mode[u.id] == "off" and out.mode in ("heat", "cool") and house.mode in ("heat", "cool")
                     sim.command(u.id, out.mode, out.setpoint)
                     if held_fans.get(u.id):   # the live pipeline holds this unit's fan (fan_hold)
                         sim.set_fan(u.id, held_fans[u.id])
@@ -264,7 +290,7 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
         sim.advance(1)
     short = lambda v, lim: sum(1 for x in v if x < lim)
     return {"comfort_rms_F": round(math.sqrt(err2 / n_err), 3) if n_err else None,
-            "starts": starts, "starts_total": sum(starts.values()),
+            "starts": starts, "starts_total": sum(starts.values()), "wakes": wakes,
             "short_runs": {u: short(v, settings.min_run_min or 15) for u, v in runs.items()},
             "short_rests": {u: short(v, settings.min_off_min or 10) for u, v in rests.items()},
             "min_run_min": {u: round(min(v), 1) if v else None for u, v in runs.items()},

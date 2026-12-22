@@ -116,6 +116,12 @@ class Settings:
     # overstates it for bedroom_3 (7.0 F/h; 4.5 forecasts better on Dec 7-13 and 14-20, 2 h error 1.46 -> 1.36 F), which
     # made the planner count on heat that didn't come and leave the room cold.
     leak_room_scale: str = ""
+    # Planning over plausible houses (particles.py): how many (0: off, plan on the fitted model alone), how much the
+    # fit's parameter uncertainty is widened (variance factor; 1000 gave honest, slightly wide forecast ranges on two held-out weeks with 14-day fits,
+    # tools/uncertainty_lab.py), and how much extra the worst fifth of outcomes counts (0: plain expected cost).
+    scenarios: int = 0
+    scenario_inflate: float = 1000.0
+    scenario_risk: float = 0.0
     setpoint_actuator: bool = True
     model_predictor: str = "learned"  # what the joint planner predicts with: "learned" (learned.py, when its file is loaded) or "physics"
     auto_hvac: bool = False  # send hvac mode "auto" instead of heat/cool with the setpoint (it will not switch modes for us)
@@ -123,6 +129,10 @@ class Settings:
     joint_compressor_start_cost: float = 4.0
     joint_hold_class_cost: float = 1.0
     joint_hold_detail_cost: float = 0.2
+    # Switching a unit from fully off back on starts its compressor within 5 min in most wakes (12-22, the log since 12-01: 59% Davis's
+    # Room, 76% Primary, 86% air handler; Davis's runs then a median 7 min), whatever the room needs. The planner counts that share of a
+    # start for each wake (0: off). Without it a sleep -> heat -> sleep cycle looked nearly free: 10 off->on overnight 12-21/22.
+    joint_wake_start_prob: float = 0.7
     model_gate_skip_rooms: str = ""  # the owner's call (2026-11-05): rooms whose live 60/120-min score checks the readiness gate skips
     model_gate_skip_fit: bool = False  # the owner's call (2026-10-28 trial of the joint planner): hand units to the model although
     #                                    the latest fit doesn't beat 'nothing changes' on every room (the live per-room scores still count)

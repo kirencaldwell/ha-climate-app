@@ -120,10 +120,21 @@ class CoupledSim:
         self.comp_min = 0  # minutes the compressor has been running (for rooms with a start-up pulse)
         self.energy = 0.0  # full-output unit-hours
         self.commands = 0
+        # Optional unmeasured disturbance per room (doors, people): room id -> (tau h, sigma F/h, mean day, mean night),
+        # extra F/h wandering as an Ornstein-Uhlenbeck process (see particles.py). None: none (the default).
+        self.dist, self.dval = None, {}
+        # Optional start-up on waking: unit id -> (chance, minutes). Switched from off to heat/cool, the real units start their
+        # compressor whatever the room needs in most wakes (12-22, the log since 12-01: 86% / 76% / 59% for the air handler /
+        # Primary / Davis's Room, runs a median 20 / 19 / 7 min). None: the unit only follows its band (the default).
+        self.wake, self.forced, self.wake_rng = None, {}, random.Random(seed + 7919)
 
     # --- what the controller can do and see ---
     def command(self, uid: str, mode: str, setpoint_f=None):
         if mode != self.mode[uid]:
+            if self.wake and self.mode[uid] == "off" and mode in ("heat", "cool") and uid in self.wake:
+                p_, mins = self.wake[uid]
+                if self.wake_rng.random() < p_:
+                    self.forced[uid] = mins
             self.mode[uid] = mode
             self.commands += 1
         if setpoint_f is not None:
@@ -156,6 +167,12 @@ class CoupledSim:
             for uid, u in self.m.units.items():
                 was = self.running[uid]
                 y, self.running[uid] = hm.unit_output(u, self.mode[uid], self.sp[uid], hm.unit_reading(self.m, uid, self.temps), was)
+                if self.forced.get(uid, 0) > 0:
+                    if self.mode[uid] in ("heat", "cool"):   # the start-up run after a wake: full output, then the band again
+                        y, self.running[uid] = (1.0 if self.mode[uid] == "heat" else -1.0), True
+                        self.forced[uid] -= 1
+                    else:
+                        self.forced[uid] = 0
                 y *= hm.fan_factor(u, self.fan[uid])
                 self.starts += (not was) and self.running[uid]
                 self.output[uid] = y
@@ -166,8 +183,16 @@ class CoupledSim:
             pulse = ({rid: math.exp(-(self.comp_min + 0.5) / (r.leak_pulse_tau_h * 60)) for rid, r in self.m.rooms.items()
                       if r.leak_pulse and r.leak_pulse_tau_h > 0} if on else None)
             self.comp_min = self.comp_min + 1 if on else 0
+            offs = None
+            if self.dist:
+                night = self.now.hour >= 22 or self.now.hour < 7
+                for rid, (tau, sig, mu_d, mu_n) in self.dist.items():
+                    mu = mu_n if night else mu_d
+                    a = math.exp(-(1 / 60) / tau)
+                    self.dval[rid] = mu + a * (self.dval.get(rid, mu) - mu) + sig * math.sqrt(1 - a * a) * self.rng.gauss(0, 1)
+                offs = dict(self.dval)
             d = hm.derivative(self.m, self.temps, self.weather.outdoor(self.now), self.weather.sun(self.now), self.effect,
-                              leaks, pulse=pulse)
+                              leaks, pulse=pulse, offsets=offs)
             for rid, v in d.items():
                 self.temps[rid] += v / 60
             self.now += timedelta(minutes=1)

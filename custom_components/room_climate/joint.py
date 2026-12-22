@@ -79,6 +79,10 @@ class JointSettings:
     terminal_h: float = 0.5
     switch_cost: float = 3.0
     switch_margin: float = 0.15
+    wake_start_prob: float = 0.0  # chance that switching a unit from fully off back on starts its compressor in the next minutes
+    #                               whatever the room needs (the unit's own start-up); counted as that share of a unit start (and of a
+    #                               compressor start when nothing else runs) when the model doesn't already predict the start
+    risk_weight: float = 0.0  # with scenarios: weight on how much worse the worst fifth of outcomes is than the average (0: plain expected cost)
     sleep_option: bool = True  # a unit that isn't needed may be switched fully OFF for a block, not just idle in the house mode:
     #                            the 10-27/28 experiment showed an idle-in-heat unit passes the other compressor's heat to its room
     #                            (Bedroom 3 +2 F in an hour of the Primary's run; fully off: +0.5, about the sun)
@@ -128,11 +132,14 @@ class JointPlanner:
     def plan(self, m: hm.HouseModel, rooms: list, units: list, temps: dict, now: datetime, house: core.HouseState,
              running: dict, outdoor, sun_at, settings: core.Settings = core.Settings(), ignore=(), fixed=None,
              lagged=None, fans=None, masses=None, offsets=None, leak_scale=None, effect_scale=None,
-             unit_temps=None, comp=None, fixed_pattern=None, fixed_mode=None, learned=None) -> JointPlan:
+             unit_temps=None, comp=None, fixed_pattern=None, fixed_mode=None, learned=None, scenarios=None) -> JointPlan:
         """`fixed_pattern` (unit id -> option labels per block, e.g. a previous plan's `pattern`): evaluate just that pattern in
         `fixed_mode` (default the house's mode) and return its cost, with no search (to compare register / door configurations
         cheaply). A label "run1" means a unit's first run option.
-        `learned` = (LearnedHouse, state) predicts instead of the thermal model; state = mpc.Shadow.learned_state()."""
+        `learned` = (LearnedHouse, state) predicts instead of the thermal model; state = mpc.Shadow.learned_state().
+        `scenarios` = [(HouseModel, offsets, masses)]: plausible houses (particles.HouseFilter.scenarios); each plan's cost is
+        its expected cost over them (plus JointSettings.risk_weight x how much worse the worst fifth is), not its cost on
+        the one fitted model."""
         js = self.js
         fixed = fixed or {}
         blocks, k = [], 0
@@ -239,73 +246,112 @@ class JointPlanner:
             evals[0] += 1
             run_now = {uid: running.get(uid, False) and (uid in fixed or mode == house.mode) for uid in m.units}
             modes_by_unit = {uid: (fixed[uid][0] if uid in fixed else mode) for uid in m.units}
-            cur, lag, mass = dict(temps), dict(lagged) if lagged is not None else None, dict(masses or {})
-            comp_state = dict(comp) if comp is not None else None
-            run = dict(run_now)
-            opts = opts_for(mode)
-            traj, outs, first_sp, first_fan = [], [], {}, {}
-            block_cmds = []
-            for bi, (a, b) in enumerate(blocks):
-                sps, fan_now, bmodes = {}, dict(fans or {}), dict(modes_by_unit)
-                for u in known:
-                    runb, fan, gap = opts[u.id][pattern[u.id][bi]]
-                    if fan == "sleep":  # fully off for this block: no setpoint, no leak
-                        bmodes[u.id], sps[u.id] = "off", None
+            def sim(mm, offs, mass0):
+                """Roll the pattern out on one house (mm, its disturbance offsets, its mass states)."""
+                cur, lag, mass = dict(temps), dict(lagged) if lagged is not None else None, dict(mass0 or {})
+                comp_state = dict(comp) if comp is not None else None
+                run = dict(run_now)
+                opts = opts_for(mode)
+                traj, outs, first_sp, first_fan = [], [], {}, {}
+                block_cmds = []
+                for bi, (a, b) in enumerate(blocks):
+                    sps, fan_now, bmodes = {}, dict(fans or {}), dict(modes_by_unit)
+                    for u in known:
+                        runb, fan, gap = opts[u.id][pattern[u.id][bi]]
+                        if fan == "sleep":  # fully off for this block: no setpoint, no leak
+                            bmodes[u.id], sps[u.id] = "off", None
+                            if bi == 0:
+                                first_sp[u.id], first_fan[u.id] = None, "sleep"
+                            continue
+                        if runb is None:  # setpoint option: the unit holds target + offset itself; whether it runs follows from the model
+                            z = zone[u.id]
+                            k_ = min(len(times) - 1, (a + b) // 2)
+                            w_ = sum(tw[r.id][k_][1] for r in z) if z else 0.0
+                            if w_ > 0:
+                                tgt_u = sum(tw[r.id][k_][0] * tw[r.id][k_][1] for r in z) / w_
+                            elif z:   # every room it serves is "don't care" now (12-18 22:07: the night coast + a dead sensor)
+                                tgt_u = sum(tw[r.id][k_][0] for r in z) / len(z)
+                            else:
+                                tgt_u = hm.unit_reading(mm, u.id, cur)
+                            sps[u.id] = None if tgt_u is None else core.to_grid(max(u.min_setpoint, min(u.max_setpoint, tgt_u + gap)))
+                            if bi == 0:
+                                first_sp[u.id], first_fan[u.id] = sps[u.id], None
+                            continue
+                        rd = unit_temps.get(u.id) if ((bi == 0 or learned is not None) and unit_temps and unit_temps.get(u.id) is not None) \
+                            else hm.unit_reading(mm, u.id, cur)
+                        sps[u.id] = sp_for(u, mode, rd, runb, gap)
+                        if runb and fan:
+                            fan_now[u.id] = fan
                         if bi == 0:
-                            first_sp[u.id], first_fan[u.id] = None, "sleep"
+                            first_sp[u.id], first_fan[u.id] = sps[u.id], (fan if runb else None)
+                    sps.update({uid: f[1] for uid, f in fixed.items()})
+                    if learned is not None:
+                        block_cmds.append({uid: (bmodes.get(uid, "off"), sps.get(uid), fan_now.get(uid)) for uid in m.units})
                         continue
-                    if runb is None:  # setpoint option: the unit holds target + offset itself; whether it runs follows from the model
-                        z = zone[u.id]
-                        k_ = min(len(times) - 1, (a + b) // 2)
-                        w_ = sum(tw[r.id][k_][1] for r in z) if z else 0.0
-                        if w_ > 0:
-                            tgt_u = sum(tw[r.id][k_][0] * tw[r.id][k_][1] for r in z) / w_
-                        elif z:   # every room it serves is "don't care" now (12-18 22:07: the night coast + a dead sensor)
-                            tgt_u = sum(tw[r.id][k_][0] for r in z) / len(z)
-                        else:
-                            tgt_u = hm.unit_reading(m, u.id, cur)
-                        sps[u.id] = None if tgt_u is None else core.to_grid(max(u.min_setpoint, min(u.max_setpoint, tgt_u + gap)))
-                        if bi == 0:
-                            first_sp[u.id], first_fan[u.id] = sps[u.id], None
-                        continue
-                    rd = unit_temps.get(u.id) if ((bi == 0 or learned is not None) and unit_temps and unit_temps.get(u.id) is not None) \
-                        else hm.unit_reading(m, u.id, cur)
-                    sps[u.id] = sp_for(u, mode, rd, runb, gap)
-                    if runb and fan:
-                        fan_now[u.id] = fan
-                    if bi == 0:
-                        first_sp[u.id], first_fan[u.id] = sps[u.id], (fan if runb else None)
-                sps.update({uid: f[1] for uid, f in fixed.items()})
-                if learned is not None:
-                    block_cmds.append({uid: (bmodes.get(uid, "off"), sps.get(uid), fan_now.get(uid)) for uid in m.units})
-                    continue
-                tr, ou, run = hm.rollout(m, cur, bmodes, sps, run, outdoor_seq[a:b], sun_seq[a:b], dt_h, 1, lag,
-                                         None, fans=fan_now, masses=mass, offsets=offsets, leak_scale=leak_scale,
-                                         effect_scale=effect_scale, comp=comp_state)
-                traj += tr
-                outs += ou
-                cur = tr[-1]
+                    tr, ou, run = hm.rollout(mm, cur, bmodes, sps, run, outdoor_seq[a:b], sun_seq[a:b], dt_h, 1, lag,
+                                             None, fans=fan_now, masses=mass, offsets=offs, leak_scale=leak_scale,
+                                             effect_scale=effect_scale, comp=comp_state)
+                    traj += tr
+                    outs += ou
+                    cur = tr[-1]
+                return traj, outs, first_sp, first_fan, block_cmds
+
+            traj, outs, first_sp, first_fan, block_cmds = sim(m, offsets, masses)
             if learned is not None:
                 traj, outs = learned_rollout(block_cmds)
-            c = 0.0
-            for i, tk in enumerate(traj):
-                for r in scored:
-                    tgt, w = tw[r.id][i]
-                    t = tk[r.id]
-                    aim = js.aim_weight * w * (t - (tgt - settings.aim_offset)) ** 2
-                    c += (optimizer.band_cost(t, tgt, w, settings) + aim) * dt_h * end_w[i]
-                c += js.energy_cost * sum(abs(y) for y in outs[i].values()) * dt_h
-            on = {uid: run_now.get(uid, False) for uid in m.units}
-            comp_on = any(on.values())
-            thr = LEARNED_ON if learned is not None else 1e-9
-            for i in range(n_steps):
-                now_on = {uid: abs(outs[i].get(uid, 0.0)) > thr for uid in m.units}
-                for uid in m.units:
-                    if now_on[uid] and not on[uid]:
-                        c += js.unit_start_cost
-                if any(now_on.values()) and not comp_on:
-                    c += js.compressor_start_cost
-                on, comp_on = now_on, any(now_on.values())
+            labs_ = labels_for(mode)
+            wakes = {}  # model step -> unit ids switched from fully off back on at that step's block start
+            if js.wake_start_prob > 0:
+                for u in known:
+                    asleep = cmd_now.get(u.id) == "sleep"
+                    for bi, (a, b) in enumerate(blocks):
+                        s_ = labs_[u.id][pattern[u.id][bi]] == "sleep"
+                        if asleep and not s_ and a < n_steps:
+                            wakes.setdefault(a, []).append(u.id)
+                        asleep = s_
+            wake_win = max(1, int(round(5 / js.step_min)))  # a start the model predicts within 5 min of a wake is the same start
+
+            def cost_of(traj, outs):
+                c = 0.0
+                for i, tk in enumerate(traj):
+                    for r in scored:
+                        tgt, w = tw[r.id][i]
+                        t = tk[r.id]
+                        aim = js.aim_weight * w * (t - (tgt - settings.aim_offset)) ** 2
+                        c += (optimizer.band_cost(t, tgt, w, settings) + aim) * dt_h * end_w[i]
+                    c += js.energy_cost * sum(abs(y) for y in outs[i].values()) * dt_h
+                on = {uid: run_now.get(uid, False) for uid in m.units}
+                comp_on = any(on.values())
+                thr = LEARNED_ON if learned is not None else 1e-9
+                for i in range(n_steps):
+                    now_on = {uid: abs(outs[i].get(uid, 0.0)) > thr for uid in m.units}
+                    for uid in m.units:
+                        if now_on[uid] and not on[uid]:
+                            c += js.unit_start_cost
+                    if any(now_on.values()) and not comp_on:
+                        c += js.compressor_start_cost
+                    for uid in wakes.get(i, ()):
+                        if uid in m.units and not on[uid] and not any(abs(outs[j].get(uid, 0.0)) > thr
+                                                                      for j in range(i, min(n_steps, i + wake_win))):
+                            c += js.wake_start_prob * (js.unit_start_cost + (0.0 if comp_on else js.compressor_start_cost))
+                    on, comp_on = now_on, any(now_on.values())
+                return c
+
+            if scenarios and learned is None:
+                # expected cost over plausible houses (particles.py / model.sample): each rolls the same commands out
+                # on its own parameters and disturbance; the trajectory shown is the fitted model's
+                cs = []
+                for mm, offs, ms in scenarios:
+                    m0 = dict(masses or {}); m0.update(ms or {})
+                    tr_s, ou_s = sim(mm, offs, m0)[:2]
+                    cs.append(cost_of(tr_s, ou_s))
+                c = sum(cs) / len(cs)
+                if js.risk_weight > 0:
+                    # the worse fifth of the outcomes counted extra (when a bad outcome hurts more than its share)
+                    worst = sorted(cs)[-max(1, len(cs) // 5):]
+                    c += js.risk_weight * (sum(worst) / len(worst) - c)
+            else:
+                c = cost_of(traj, outs)
             for u in known:
                 p = pattern[u.id]
                 c += js.change_cost * sum(1 for x, y in zip(p, p[1:]) if x != y)

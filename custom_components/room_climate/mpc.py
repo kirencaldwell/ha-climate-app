@@ -24,6 +24,7 @@ try:
     from . import mlmodel
     from . import model as hm
     from . import observer
+    from . import particles
     from . import openings
     from . import optimizer
 except ImportError:  # offline
@@ -33,6 +34,7 @@ except ImportError:  # offline
     import mlmodel  # type: ignore
     import model as hm  # type: ignore
     import observer  # type: ignore
+    import particles  # type: ignore
     import openings  # type: ignore
     import optimizer  # type: ignore
 
@@ -136,6 +138,12 @@ class ShadowPlanner:
         # The joint run/fan planner (joint.py), shadow only: what it would do if it ran the house, every 15 min, with its own
         # hypothetical house mode. Slow (pure-Python search), so it backs off if a plan takes too long.
         self.joint = joint.JointPlanner()
+        # Planning over plausible houses (Settings.scenarios > 0): built from the model's fitted uncertainty and
+        # disturbance (meta "uncertainty", "disturbance") when the setting is first on and after every new model; fed
+        # every tick; None while off.
+        self.scen = None
+        self.scen_key = None
+        self.scen_error = None
         self.joint_every = timedelta(minutes=15)
         self.next_joint: datetime = None
         self.jhouse = core.HouseState()
@@ -421,6 +429,7 @@ class ShadowPlanner:
         own held-out check, and wiping the scores would knock any unit under model control back out every night."""
         self.model = m
         self.next_plan = None
+        self.scen, self.scen_key = None, None
 
     # --- every tick (cheap) ---
     def observe(self, now: datetime, temps: dict, actual: dict = None, outdoor=None, sun: float = 0.0):
@@ -468,6 +477,15 @@ class ShadowPlanner:
             self._advance(now, temps, actual, outdoor, sun)
             if self.correct:
                 self.observer.update(self.model, now, temps, actual, outdoor, sun, self.lagged, self.masses, self.comp)
+            if self.scen is not None:
+                try:
+                    self.scen.observe(now, temps, {u: a.get("mode") or "off" for u, a in actual.items()},
+                                      {u: a.get("setpoint") for u, a in actual.items()},
+                                      {u: bool(a.get("running")) for u, a in actual.items()},
+                                      {u: a.get("fan") for u, a in actual.items()},
+                                      outdoor if isinstance(outdoor, (int, float)) else None, sun)
+                except Exception as e:  # noqa: BLE001 - the scenarios are optional: say why, plan without them
+                    self.scen_error = f"observe: {type(e).__name__}: {e}"
             if self.next_track is None or now >= self.next_track:
                 self.next_track = now + self.track_every
                 start = {r: temps[r] for r in self.model.rooms if temps.get(r) is not None}
@@ -683,6 +701,29 @@ class ShadowPlanner:
             except Exception as e:  # noqa: BLE001
                 self.lobs.error = f"{type(e).__name__}: {e}"
 
+    def _scenarios(self, settings):
+        """The plausible houses to plan over (Settings.scenarios), or None: off, or the model has no fitted uncertainty
+        yet (a model from before v0.48 plans as before until the next nightly fit)."""
+        k = int(getattr(settings, "scenarios", 0) or 0)
+        unc = (self.model.meta or {}).get("uncertainty") if self.model is not None else None
+        if k <= 0 or not unc:
+            self.scen, self.scen_key = None, None
+            return None
+        key = (k, float(settings.scenario_inflate))
+        if self.scen is None or self.scen_key != key:
+            try:
+                dists = {r: particles.Dist.from_dict(v) for r, v in ((self.model.meta or {}).get("disturbance") or {}).items()}
+                self.scen = particles.ScenarioSource(self.model, k=k, inflate=key[1], dists=dists)
+                self.scen_key, self.scen_error = key, None
+            except Exception as e:  # noqa: BLE001
+                self.scen, self.scen_key, self.scen_error = None, None, f"build: {type(e).__name__}: {e}"
+                return None
+        try:
+            return self.scen.scenarios()
+        except Exception as e:  # noqa: BLE001
+            self.scen_error = f"draw: {type(e).__name__}: {e}"
+            return None
+
     def _joint_plan(self, now, rooms, units, temps, actual, outdoor, sun_at, settings, ignore, fixed, live=False):
         """What the joint planner would do now, with its own house mode. Shadow: never sent anywhere. `live`
         (model_planner "joint"): it becomes the model's decision for the units under model control."""
@@ -690,6 +731,7 @@ class ShadowPlanner:
         js = self.joint.js  # the cycling costs are settings, so they can be tuned without a deploy
         js.unit_start_cost, js.compressor_start_cost = settings.joint_unit_start_cost, settings.joint_compressor_start_cost
         js.hold_class_cost, js.hold_detail_cost = settings.joint_hold_class_cost, settings.joint_hold_detail_cost
+        js.wake_start_prob = getattr(settings, "joint_wake_start_prob", 0.0)
         js.setpoint_actuator = settings.setpoint_actuator
         self.auto_hvac = settings.auto_hvac
         running = {u: bool(a.get("running")) for u, a in actual.items()}
@@ -709,7 +751,10 @@ class ShadowPlanner:
         elif self.learned is None:
             self.learned_error = None
         if p is None:
-            p = self.joint.plan(self.model, rooms, units, temps, now, self.jhouse, running, outdoor, sun_at, settings, **kw)
+            scen = self._scenarios(settings)
+            js.risk_weight = settings.scenario_risk if scen else 0.0
+            p = self.joint.plan(self.model, rooms, units, temps, now, self.jhouse, running, outdoor, sun_at, settings,
+                                **({"scenarios": scen} if scen else {}), **kw)
         mode = self.jhouse.mode
         from_off = mode not in ("heat", "cool")
         forced = next((f[0] for f in fixed.values() if f[0] in ("heat", "cool")), None)
@@ -986,7 +1031,9 @@ class ShadowPlanner:
             "joint": None if self.jplan is None else {
                 "at": self.jplan_at.isoformat(), "ms": self.jplan_ms, "house": self.jhouse.mode, "mode": self.jplan.mode,
                 "reason": self.jplan.reason, "cost": round(self.jplan.cost, 3), "pattern": self.jplan.pattern,
-                "fans": self.jplan.fans, "flips_24h": len(self.jflips), "error": self.jerror},
+                "fans": self.jplan.fans, "flips_24h": len(self.jflips), "error": self.jerror,
+                "scenarios": ({"k": self.scen.k, "disturbance": self.scen.summary()} if self.scen is not None else None),
+                "scenario_error": self.scen_error},
             "learned": {"loaded": self.learned is not None, "used": self.learned_used, "error": self.learned_error,
                         "meta": getattr(self.learned, "meta", None), "observer": self.lobs.debug(),
                         "previous": (getattr(self.learned_prev, "meta", None) or {}).get("exported"),

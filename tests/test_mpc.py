@@ -391,6 +391,57 @@ def test_the_optimizer_plan_does_not_touch_the_decision_while_the_joint_planner_
     assert sh2.live_reason and sh2.live_reason.startswith("joint") and all("setpoint" in d for d in sh2.decision.values())
 
 
+def test_joint_planner_expected_cost_over_scenarios():
+    """With scenarios the planner scores each plan by its average cost over them: copies of the model change nothing;
+    houses that disagree (Davis's Room leaking much more or less while idle) give a different expected cost, and the
+    risk weight only adds (the worst fifth is never better than the average)."""
+    import copy
+    import joint
+    truth, rooms, units, s = _house()
+    start = datetime.fromisoformat("2026-10-16T03:00:00-07:00")
+    w = coupled.Weather(start, 2, mean=50, seed=5)
+    temps = {r.id: 65.0 for r in rooms}
+    house = core.HouseState("heat", start - timedelta(hours=3))
+    running = {u.id: False for u in units}
+    args = (truth, rooms, units, temps, start, house, running, w.outdoor, w.sun, s)
+    base = joint.JointPlanner().plan(*args)
+    same = joint.JointPlanner().plan(*args, scenarios=[(truth, None, None)] * 3)
+    assert abs(base.cost - same.cost) < 1e-9 and base.pattern == same.pattern
+    lo, hi = copy.deepcopy(truth), copy.deepcopy(truth)
+    for mm, f in ((lo, 0.2), (hi, 3.0)):
+        mm.rooms["bedroom_3"].leak = {u: v * f for u, v in mm.rooms["bedroom_3"].leak.items()}
+    spread = joint.JointPlanner().plan(*args, scenarios=[(lo, None, None), (hi, None, None)])
+    assert abs(spread.cost - base.cost) > 1e-6
+    risky = joint.JointPlanner(joint.JointSettings(risk_weight=1.0)).plan(*args, scenarios=[(lo, None, None), (hi, None, None)])
+    assert risky.cost >= spread.cost - 1e-9
+
+
+def test_joint_planner_counts_a_wake_from_fully_off_as_a_likely_start():
+    """A unit the last plan had fully off: a pattern that switches it back on costs a share of a unit start (and of a compressor
+    start, nothing else running) more with wake_start_prob, unless the model already predicts that start; staying off doesn't."""
+    import joint
+    truth, rooms, units, s = _house()
+    start = datetime.fromisoformat("2026-10-16T03:00:00-07:00")
+    w = coupled.Weather(start, 2, mean=50, seed=5)
+    temps = {r.id: 70.0 for r in rooms}   # warm: no unit needs to run, so the model predicts no start on waking
+    house = core.HouseState("heat", start - timedelta(hours=3))
+    running = {u.id: False for u in units}
+    args = (truth, rooms, units, temps, start, house, running, w.outdoor, w.sun, s)
+    probe = joint.JointPlanner().plan(*args)
+    nb = len(next(iter(probe.pattern.values())))
+    awake = next(l for l in probe.pattern["minisplit_2"] if l != "sleep")
+
+    def cost(prob, labels):
+        pl = joint.JointPlanner(joint.JointSettings(wake_start_prob=prob))
+        pl.prev = (start, "heat", {u: ["sleep"] * nb for u in probe.pattern})
+        pat = {u: ["sleep"] * nb for u in probe.pattern}
+        pat["minisplit_2"] = labels
+        return pl.plan(*args, fixed_pattern=pat, fixed_mode="heat").cost
+    js = joint.JointSettings()
+    woke = cost(0.7, [awake] * nb) - cost(0.0, [awake] * nb)
+    assert abs(woke - 0.7 * (js.unit_start_cost + js.compressor_start_cost)) < 1e-6, woke
+    assert abs(cost(0.7, ["sleep"] * nb) - cost(0.0, ["sleep"] * nb)) < 1e-9
+
 if __name__ == "__main__":
     import traceback
     fns = [f for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
