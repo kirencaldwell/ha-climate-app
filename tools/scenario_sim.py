@@ -75,6 +75,8 @@ def one(job):
         for kv in rest.rstrip("]").split(";"):
             k_, v_ = kv.split("=")
             extra[k_] = json.loads(v_)
+    if "config" in extra:   # a different room configuration (schedules, priorities) for this variant
+        cfg = json.load(open(extra.pop("config"))); cfg = cfg.get("data", cfg)
     if base == "today" and extra:
         kw["settings_over"] = extra
     elif base == "plain":

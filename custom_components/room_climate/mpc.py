@@ -732,6 +732,9 @@ class ShadowPlanner:
         js.unit_start_cost, js.compressor_start_cost = settings.joint_unit_start_cost, settings.joint_compressor_start_cost
         js.hold_class_cost, js.hold_detail_cost = settings.joint_hold_class_cost, settings.joint_hold_detail_cost
         js.wake_start_prob = getattr(settings, "joint_wake_start_prob", 0.0)
+        js.energy_cost = getattr(settings, "joint_energy_cost", js.energy_cost)
+        js.block_min = core.block_minutes(getattr(settings, "joint_block_min", ""), joint.JointSettings.block_min)
+        js.sp_levels = core.float_list(getattr(settings, "joint_sp_levels", ""), joint.JointSettings.sp_levels)
         js.setpoint_actuator = settings.setpoint_actuator
         self.auto_hvac = settings.auto_hvac
         running = {u: bool(a.get("running")) for u, a in actual.items()}

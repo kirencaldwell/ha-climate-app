@@ -177,9 +177,16 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
                    ("setpoint_actuator", "setpoint_actuator")):
         if hasattr(settings, b_):
             setattr(js, a_, getattr(settings, b_))
+    if hasattr(settings, "joint_energy_cost"):
+        js.energy_cost = settings.joint_energy_cost
+    if hasattr(core, "block_minutes"):
+        js.block_min = core.block_minutes(getattr(settings, "joint_block_min", ""), joint.JointSettings.block_min)
+    if hasattr(core, "float_list"):
+        js.sp_levels = core.float_list(getattr(settings, "joint_sp_levels", ""), joint.JointSettings.sp_levels)
     if scen is not None:
         js.risk_weight = getattr(settings, "scenario_risk", 0.0)
     next_plan, plans, plan_s, fails, held, wakes = start, 0, 0.0, 0, 0, 0
+    miss_cold, miss_warm = {}, {}
     starts = {u.id: 0 for u in units}
     runs = {u.id: [] for u in units}; rests = {u.id: [] for u in units}
     since_change = {u.id: None for u in units}
@@ -218,6 +225,12 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
         he = core.house_error(rooms, temps, now, settings)
         if he:
             err2 += he["weighted_rms_F"] ** 2; n_err += 1
+        for r in rooms:   # each room's priority-weighted degree-minutes outside +-1 F of its target (rooms with a unit)
+            pr = core.room_priority(r, now)
+            if pr > 0 and r.unit and r.id in temps:
+                tg = core.target_temp(r, now)
+                miss_cold[r.id] = miss_cold.get(r.id, 0.0) + pr * max(0.0, tg - 1.0 - temps[r.id])
+                miss_warm[r.id] = miss_warm.get(r.id, 0.0) + pr * max(0.0, temps[r.id] - tg - 1.0)
         for r in rooms:   # the dashboard's comfort share: rooms you care about with a unit of their own, weighted by priority
             pr = core.room_priority(r, now)
             if pr >= 1 and r.unit and r.id in temps:
@@ -291,6 +304,7 @@ def run_night(L, m, cfg, start, hours, lm=None, every_min=15, seed=0, quiet=True
     short = lambda v, lim: sum(1 for x in v if x < lim)
     return {"comfort_rms_F": round(math.sqrt(err2 / n_err), 3) if n_err else None,
             "starts": starts, "starts_total": sum(starts.values()), "wakes": wakes,
+            "miss_cold_h": {k: round(v / 60, 2) for k, v in miss_cold.items()}, "miss_warm_h": {k: round(v / 60, 2) for k, v in miss_warm.items()},
             "short_runs": {u: short(v, settings.min_run_min or 15) for u, v in runs.items()},
             "short_rests": {u: short(v, settings.min_off_min or 10) for u, v in rests.items()},
             "min_run_min": {u: round(min(v), 1) if v else None for u, v in runs.items()},

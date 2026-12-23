@@ -133,6 +133,15 @@ class Settings:
     # Room, 76% Primary, 86% air handler; Davis's runs then a median 7 min), whatever the room needs. The planner counts that share of a
     # start for each wake (0: off). Without it a sleep -> heat -> sleep cycle looked nearly free: 10 off->on overnight 12-21/22.
     joint_wake_start_prob: float = 0.7
+    # The planner's look-ahead as block lengths in minutes ("" = joint.JointSettings' 15,15,15,15,30,30: two hours) and its cost per
+    # hour of full unit output (comfort and starts are in the same units). With two hours it can't see a morning target in time to
+    # warm a slow room for it, and with ~0 energy cost it has no reason to let an unused room coast: the schedule had to do both.
+    joint_block_min: str = ""
+    # The setpoint offsets from a unit's rooms' target the planner may choose ("" = joint.JointSettings' -3,-1.5,0,1.5,3). The air
+    # handler reads the kitchen: at +3 with the kitchen on target it gives ~75% output, so full output (all a cold living room can
+    # get) was never a choice. Offsets are clamped to each unit's setpoint range.
+    joint_sp_levels: str = ""
+    joint_energy_cost: float = 0.02
     model_gate_skip_rooms: str = ""  # the owner's call (2026-11-05): rooms whose live 60/120-min score checks the readiness gate skips
     model_gate_skip_fit: bool = False  # the owner's call (2026-10-28 trial of the joint planner): hand units to the model although
     #                                    the latest fit doesn't beat 'nothing changes' on every room (the live per-room scores still count)
@@ -652,6 +661,24 @@ def stabilize(cmd: Command, prev: Optional[tuple[Command, datetime]], now: datet
         return Command(cmd.mode, pcmd.setpoint, f"{cmd.reason} (holding {pcmd.setpoint:g}°: recently changed)",
                        cmd.active, cmd.raw), False
     return cmd, True
+
+
+def float_list(text: str, default: tuple) -> tuple:
+    """"-3/-1.5/0/3/6" or "-3,0,3" -> floats; empty or unreadable -> `default`."""
+    try:
+        v = tuple(float(x) for x in str(text or "").replace(" ", "").replace("/", ",").split(",") if x)
+    except ValueError:
+        return tuple(default)
+    return v or tuple(default)
+
+
+def block_minutes(text: str, default: tuple) -> tuple:
+    """Setting joint_block_min ("15,15,30,60") -> block lengths in minutes; empty or unreadable -> `default`."""
+    try:
+        v = tuple(int(x) for x in str(text or "").replace(" ", "").replace("/", ",").split(",") if x)
+    except ValueError:
+        return tuple(default)
+    return v if v and all(x > 0 for x in v) else tuple(default)
 
 
 def fan_hold_map(settings: Settings) -> dict:
