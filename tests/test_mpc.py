@@ -314,6 +314,8 @@ def test_changing_what_a_unit_is_doing_now_costs_something():
     assert abs(cost((start, "heat", cur), cur) - cost(None, cur)) < 1e-9  # keeping what it is doing costs nothing extra
     detail = {"air_handler": ["sp@+0"] * 6}
     assert abs(cost((start, "heat", cur), detail) - cost(None, detail) - joint.JointSettings().hold_detail_cost) < 1e-9  # a gap change: the cheap one
+    coming = {"air_handler": ["sp@+1.5", "sp@+0", "sp@+0", "sp@+0", "sp@+0", "sp@+0"]}
+    assert abs(cost((start, "heat", coming), detail) - cost(None, detail)) < 1e-9  # doing now what the last plan had next: free
 
 
 def test_readiness_can_skip_named_rooms_live_score_checks_only():

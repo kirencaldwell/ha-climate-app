@@ -171,14 +171,19 @@ class JointPlanner:
             next((k for k, (r_, f_, g_) in enumerate(ol) if r_ and g_ == js.gaps[len(js.gaps) // 2]), 0)
         nb = len(blocks)
         cmd_now = {}  # unit id -> option label the last plan has it doing at this time
+        cmd_next = {}  # unit id -> what the last plan has it doing in its next block (a change already planned)
         if self.prev is not None:
             t0_, _, pat_ = self.prev
             sh_ = max(0, int(((now - t0_).total_seconds() / 60) // js.block_min[0]))
             cmd_now = {uid: p_[min(sh_, len(p_) - 1)] for uid, p_ in pat_.items() if p_}
+            cmd_next = {uid: p_[min(sh_ + 1, len(p_) - 1)] for uid, p_ in pat_.items() if p_}
 
         def hold(uid, lab):
+            # The fee is for changing course, not for carrying out a change the last plan already had coming next: the
+            # plans re-run every few minutes, so a change charged now but free one block later would be put off forever
+            # (12-23 21:07-21:40: Davis's Room 2.5 F cold, every plan "heat in 15 min").
             prev = cmd_now.get(uid)
-            if prev is None or prev == lab:
+            if prev is None or prev == lab or cmd_next.get(uid) == lab:
                 return 0.0
             cls = lambda x: "run" if x.startswith("run") else "sp" if x.startswith("sp@") else x
             return js.hold_class_cost if cls(prev) != cls(lab) else js.hold_detail_cost
