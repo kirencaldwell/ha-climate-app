@@ -47,6 +47,17 @@ class RoomModel:
     # where it wins on held-out data. 0: none.
     leak_pulse: float = 0.0
     leak_pulse_tau_h: float = 0.0
+    # Door: with the room's door open by D (0 closed .. 1 wide), extra coupling D * door_coupling[j] toward each neighbour
+    # and D * door_bias F/h (the house air that comes in). Empty / 0: the door isn't modelled (D is then ignored).
+    # Fitted (fit.refine_paths with a door series: the owner's door sensors, else a schedule prior).
+    door_coupling: dict = field(default_factory=dict)
+    door_bias: float = 0.0
+    # After-run leak: right after its own unit u stops, more of the shared compressor's heat reaches the room through the
+    # idle unit (hot coil, refrigerant still flowing): extra leak_after[u] * exp(-h since u last ran / leak_after_tau_h)
+    # per unit of leak drive. Davis's Room rose a median 1.4 F in the 20 min after its unit stopped while another ran
+    # (0.2 F when switched fully off). Fitted (fit.choose_after), kept only where it wins on held-out data. Empty: none.
+    leak_after: dict = field(default_factory=dict)
+    leak_after_tau_h: float = 0.0
 
 
 @dataclass
@@ -250,14 +261,15 @@ def mass_step(r: RoomModel, M, t, dt_h: float):
 
 def derivative(m: HouseModel, temps: dict, outdoor, sun: float, outputs: dict, leaks: dict = None,
                masses: dict = None, offsets: dict = None, leak_scale: dict = None, diag: dict = None,
-               effect_scale: dict = None, pulse: dict = None) -> dict:
+               effect_scale: dict = None, pulse: dict = None, doors: dict = None, after: dict = None) -> dict:
     """dT/dt (F/h) for every modelled room with a temperature. `sun`: a sun vector (sun_vector) or overhead 0..1.
     `masses`: room id -> its mass temperature (rooms with a mass state; missing: taken at the air's).
     The observer's corrections (observer.py): `offsets` room id -> extra F/h the model doesn't explain, `leak_scale`
     room id -> multiplier on that room's leak term (1: as fitted), `effect_scale` room id -> {unit id: multiplier on
     that unit's heating and cooling effect on the room}. `diag`, if given, receives each room's leak term (F/h) under
     diag["leak"][room] and each unit's effect under diag["unit"][room][unit] (signed: + warms). `pulse`: room id -> the
-    start-up pulse's current shape exp(-t_on / tau), 0..1 (rooms with a leak_pulse; missing: no pulse)."""
+    start-up pulse's current shape exp(-t_on / tau), 0..1 (rooms with a leak_pulse; missing: no pulse). `after`: unit id ->
+    hours since it last ran (rooms with a leak_after; missing: long ago, no after-run leak)."""
     out = {}
     sv = as_sun(sun)
     for rid, r in m.rooms.items():
@@ -273,6 +285,13 @@ def derivative(m: HouseModel, temps: dict, outdoor, sun: float, outputs: dict, l
             tj = temps.get(j)
             if tj is not None:
                 d += c * (tj - t)
+        if r.door_coupling or r.door_bias:
+            dl = (doors or {}).get(rid, 1.0)   # no door reading: counted open (how it is most of the day)
+            d += dl * r.door_bias
+            for j, c in r.door_coupling.items():
+                tj = temps.get(j)
+                if tj is not None:
+                    d += dl * c * (tj - t)
         es = (effect_scale or {}).get(rid)
         for uid, y in outputs.items():
             e = 0.0
@@ -288,6 +307,11 @@ def derivative(m: HouseModel, temps: dict, outdoor, sun: float, outputs: dict, l
         lk = 0.0
         for uid, c in r.leak.items():
             lk += c * (leaks or {}).get(uid, 0.0)
+        if r.leak_after and after and r.leak_after_tau_h > 0:
+            for uid, c in r.leak_after.items():
+                s_ = after.get(uid)
+                if s_ is not None:
+                    lk += c * math.exp(-s_ / r.leak_after_tau_h) * (leaks or {}).get(uid, 0.0)
         lk *= (leak_scale or {}).get(rid, 1.0)
         d += lk
         if pulse and r.leak_pulse:
@@ -350,10 +374,14 @@ def step(m: HouseModel, temps: dict, outdoor, sun: float, mode, setpoints: dict,
         h_mid = comp.get("h", 0.0) + dt_h / 2
         pulse = {rid: math.exp(-h_mid / r.leak_pulse_tau_h) for rid, r in m.rooms.items()
                  if r.leak_pulse and r.leak_pulse_tau_h > 0}
+    since = (comp or {}).get("since") or None
     d = derivative(m, temps, outdoor, sun, outputs, leak_inputs(modes, run2, outputs, m.units), masses, offsets,
-                   leak_scale, dg, effect_scale, pulse)
+                   leak_scale, dg, effect_scale, pulse, after=since)
     if comp is not None:
         comp["h"] = comp.get("h", 0.0) + dt_h if on else 0.0
+        # hours since each unit last ran (a new dict: callers share shallow copies of comp between rollouts)
+        comp["since"] = {uid: (0.0 if outputs.get(uid, 0.0) > 1e-9 else
+                               (None if (since or {}).get(uid) is None else since[uid] + dt_h)) for uid in m.units}
     if contrib is not None:
         for rid, v in dg.get("leak", {}).items():
             c = contrib.setdefault("leak", {})

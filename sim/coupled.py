@@ -127,6 +127,7 @@ class CoupledSim:
         # compressor whatever the room needs in most wakes (12-22, the log since 12-01: 86% / 76% / 59% for the air handler /
         # Primary / Davis's Room, runs a median 20 / 19 / 7 min). None: the unit only follows its band (the default).
         self.wake, self.forced, self.wake_rng = None, {}, random.Random(seed + 7919)
+        self.since = {}  # unit id -> hours since it last ran (after-run leaks)
 
     # --- what the controller can do and see ---
     def command(self, uid: str, mode: str, setpoint_f=None):
@@ -192,7 +193,9 @@ class CoupledSim:
                     self.dval[rid] = mu + a * (self.dval.get(rid, mu) - mu) + sig * math.sqrt(1 - a * a) * self.rng.gauss(0, 1)
                 offs = dict(self.dval)
             d = hm.derivative(self.m, self.temps, self.weather.outdoor(self.now), self.weather.sun(self.now), self.effect,
-                              leaks, pulse=pulse, offsets=offs)
+                              leaks, pulse=pulse, offsets=offs, after=self.since or None)
+            self.since = {u: (0.0 if self.output[u] > 1e-9 else (None if self.since.get(u) is None else self.since[u] + 1 / 60))
+                          for u in self.m.units}
             for rid, v in d.items():
                 self.temps[rid] += v / 60
             self.now += timedelta(minutes=1)

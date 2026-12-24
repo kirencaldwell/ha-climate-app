@@ -19,6 +19,7 @@ units' logged outputs, against "nothing changes". A model is only `usable` if it
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime
 
 try:
@@ -356,6 +357,25 @@ PULSE_MAX_WORSE = 0.01  # ... while neither part may get this much worse
 MASS_K_MAX = 20.0  # 1/h: the air settling on its mass within a few minutes is as fast as 5-minute steps can follow
 
 
+def after_series(Y: dict, Lk: dict, tau_min: float) -> dict:
+    """Unit id -> per minute: its leak drive x exp(-minutes since it last ran / tau_min) (0 before it has run, and while
+    it runs, when the leak drive is 0 anyway). The after-run leak's input (RoomModel.leak_after)."""
+    out = {}
+    for u, ys in Y.items():
+        lk = Lk.get(u)
+        if lk is None:
+            continue
+        since, row = None, []
+        for k, y in enumerate(ys):
+            if y and y > 0:
+                since = 0
+            elif since is not None:
+                since += 1
+            row.append(0.0 if since is None or not lk[k] else lk[k] * math.exp(-since / tau_min))
+        out[u] = row
+    return out
+
+
 def comp_on_series(Y: dict) -> list:
     """Per minute: 1 while any unit is running (the shared compressor is on), else 0."""
     n = max((len(v) for v in Y.values()), default=0)
@@ -386,7 +406,7 @@ def mass_series(v: list, tau_h: float) -> list:
 def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: dict, Lk: dict, end: int,
                  horizon: int = OE_HORIZON_MIN, step: int = OE_STEP_MIN, every: int = OE_EVERY_MIN,
                  iters: int = OE_ITERS, tau_h: float = 0.0, Pk: list = None, pulse_tau_min: float = 0.0,
-                 want_cov: bool = False):
+                 want_cov: bool = False, D: list = None, start: int = 0, keep=None, Ak: dict = None, after_tau_min: float = 0.0):
     """Refine one room's parameters (from the slope fit) so that its simulated paths match its readings.
 
     From every `every` minutes of its training part (before `end`), the room is simulated `horizon` minutes ahead the
@@ -397,7 +417,10 @@ def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: 
     stay >= 0 except bias. With `tau_h`, the room gets a mass state of that time constant, starting each path from
     mass_series, and its coupling to the air (mass_k) is fitted too. With `Pk` (per minute exp(-t_on / tau) while the
     compressor runs, see pulse_shapes) the room gets a start-up pulse whose size (F/h) is fitted too. -> (room model,
-    report)."""
+    report). With `D` (per minute, how open the room's door is, 0..1) the room also gets door terms (RoomModel.door_coupling,
+    door_bias). `start`: paths from that minute on (with iters=0: score a held-out part); `keep(minute)`: only paths
+    starting where it's true. `Ak` (unit id -> per minute leak drive x exp(-minutes since that unit last ran / after_tau_min),
+    see after_series): the room also gets an after-run leak (RoomModel.leak_after) for its own units."""
     nbrs, us, own = list(rm.coupling), list(rm.heat), list(rm.leak)
     names = (["loss"] + [f"c:{j}" for j in nbrs] + ["solar"] + [f"sun:{k}" for k in hm.WALLS] + ["bias"]
              + [f"h:{u}" for u in us] + [f"k:{u}" for u in us] + [f"l:{u}" for u in own])
@@ -409,29 +432,39 @@ def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: 
     if tau_h > 0:
         names.append("mass")
         th0.append(rm.mass_k if rm.mass_tau_h == tau_h else 0.0)
+    aus = [u for u in own if Ak and u in Ak]
+    names += [f"a:{u}" for u in aus]
+    th0 += [rm.leak_after.get(u, 0.0) if rm.leak_after_tau_h * 60 == after_tau_min else 0.0 for u in aus]
+    if D is not None:
+        names += [f"o:{j}" for j in nbrs] + ["door"]
+        th0 += [rm.door_coupling.get(j, 0.0) for j in nbrs] + [rm.door_bias]
     p, nb_n, bias_i = len(names), len(nbrs), names.index("bias")
-    mi = p - 1 if tau_h > 0 else None
+    mi = names.index("mass") if tau_h > 0 else None
+    oi = names.index(f"o:{nbrs[0]}") if (D is not None and nbrs) else None
+    signed = {bias_i} | ({names.index("door")} if D is not None else set())
     beta = (1.0 - pow(2.718281828459045, -step / (tau_h * 60))) if tau_h > 0 else 0.0
     h = step / 60.0
     Tr = T[rid]
     Ms = mass_series(Tr, tau_h) if tau_h > 0 else None
     segs = []  # [(start temp, start mass, [(outdoor, [neighbour temps], other features, target or None)])]
-    for a in range(0, max(0, end - horizon), every):
-        if Tr[a] is None:
+    for a in range(start, max(0, end - horizon), every):
+        if Tr[a] is None or (keep is not None and not keep(a)):
             continue
         steps = []
         for k in range(a, a + horizon, step):
             sl = slice(k, k + step)
             o = _mean(out[sl])
             nb = [_mean(T[j][sl]) for j in nbrs]
-            if o is None or any(v is None for v in nb):
+            dk = _mean(D[sl]) if D is not None else None
+            if o is None or any(v is None for v in nb) or (D is not None and dk is None):
                 break
             sv = hm.mean_sun(sun[sl])
             g = ([sv.get("h", 0.0)] + [sv.get(w, 0.0) for w in hm.WALLS] + [1.0]
                  + [sum(max(0.0, y) for y in Ye[u][sl]) / step for u in us]
                  + [sum(min(0.0, y) for y in Ye[u][sl]) / step for u in us]
                  + [sum(Lk[u][sl]) / step for u in own] + ([sum(Pk[sl]) / step] if Pk is not None else []))
-            steps.append((o, nb, g, Tr[k + step] if k + step < len(Tr) else None))
+            ga = [sum(Ak[u][sl]) / step for u in aus]
+            steps.append((o, nb, g, Tr[k + step] if k + step < len(Tr) else None, dk, ga))
         if sum(st[3] is not None for st in steps) >= 3:
             segs.append((Tr[a], Ms[a] if Ms else None, steps))
     if not segs:
@@ -442,14 +475,18 @@ def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: 
         H = [[0.0] * p for _ in range(p)] if need_j else None
         gr = [0.0] * p
         cost, cnt = 0.0, 0
-        a_self = th[0] + sum(th[1:1 + nb_n])
+        a_base = th[0] + sum(th[1:1 + nb_n])
+        o_sum = sum(th[oi:oi + nb_n]) if oi is not None else 0.0
         km = th[mi] if mi is not None else 0.0
         for t0, M0, steps in segs:
             t, M = t0, M0
             S = [0.0] * p
             R = [0.0] * p  # d(mass)/d(params)
-            for o, nb, g, tgt in steps:
-                phi = [o - t] + [v - t for v in nb] + g + ([M - t] if mi is not None else [])
+            for o, nb, g, tgt, dk, ga in steps:
+                phi = [o - t] + [v - t for v in nb] + g + ([M - t] if mi is not None else []) + ga
+                if D is not None:
+                    phi += [dk * (v - t) for v in nb] + [dk]
+                a_self = a_base + (dk * o_sum if oi is not None else 0.0)
                 f = sum(th[j] * phi[j] for j in range(p))
                 if need_j:
                     if mi is None:
@@ -495,12 +532,12 @@ def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: 
     mu, it = 1e-3, 0
     for it in range(1, iters + 1):
         grad = [gr[j] + prior[j] * (th[j] - th0[j]) for j in range(p)]
-        free = [j for j in range(p) if j == bias_i or th[j] > 1e-12 or grad[j] < 0]
+        free = [j for j in range(p) if j in signed or th[j] > 1e-12 or grad[j] < 0]
         A = [[H[i][j] + ((prior[i] + mu * max(H[i][i], 1e-9)) if i == j else 0.0) for j in free] for i in free]
         dx = _lin_solve(A, [-grad[i] for i in free])
         cand = list(th)
         for i, d in zip(free, dx):
-            cand[i] = th[i] + d if i == bias_i else max(0.0, th[i] + d)
+            cand[i] = th[i] + d if i in signed else max(0.0, th[i] + d)
         if mi is not None:
             cand[mi] = min(MASS_K_MAX, cand[mi])
         cn, Hn, gn, _ = evaluate(cand)
@@ -525,7 +562,12 @@ def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: 
                        coupling={j: round(q[f"c:{j}"], 4) for j in nbrs}, leak={u: round(q[f"l:{u}"], 3) for u in own},
                        mass_k=round(q.get("mass", 0.0), 4), mass_tau_h=tau_h if q.get("mass", 0.0) > 0 else 0.0,
                        leak_pulse=round(q.get("pulse", 0.0), 3),
-                       leak_pulse_tau_h=round(pulse_tau_min / 60, 5) if q.get("pulse", 0.0) > 0 else 0.0)
+                       leak_pulse_tau_h=round(pulse_tau_min / 60, 5) if q.get("pulse", 0.0) > 0 else 0.0,
+                       door_coupling={j: round(q[f"o:{j}"], 4) for j in nbrs} if D is not None else dict(rm.door_coupling),
+                       door_bias=round(q["door"], 3) if D is not None else rm.door_bias,
+                       leak_after={u: round(q[f"a:{u}"], 3) for u in aus} if aus else dict(rm.leak_after),
+                       leak_after_tau_h=(round(after_tau_min / 60, 4) if any(q[f"a:{u}"] > 0 for u in aus) else 0.0) if aus
+                       else rm.leak_after_tau_h)
     return new, {"paths": len(segs), "iters": it, "path_rmse_slope_fit_F": round((c0 / cnt) ** 0.5, 2),
                  "path_rmse_F": round((c / cnt) ** 0.5, 2), "sse": c, **({"unc": unc} if unc else {})}
 
@@ -623,6 +665,54 @@ def choose_pulse(m: hm.HouseModel, rid: str, ts, T, out, sun, Y, splits, L, comp
     return info
 
 
+AFTER_TAUS_MIN = (10, 20)  # after-run leak fade times tried (the 12-24 lab: 10-20 min best on Davis's Room)
+
+
+def choose_after(m: hm.HouseModel, rid: str, ts, T, out, sun, Y, splits, L, comp_on):
+    """An after-run leak for a room whose own unit leaks (RoomModel.leak_after): the room refitted with it, each fade
+    time in AFTER_TAUS_MIN, scored like choose_pulse (every room simulated together, training and held-out parts). Kept
+    only if it helps over both parts together by PULSE_MIN_GAIN and makes neither worse by more than PULSE_MAX_WORSE.
+    -> report dict (m is changed when kept)."""
+    rm0 = m.rooms[rid]
+    own = [u for u in rm0.leak if u in L]
+    if not own or sum(abs(rm0.leak[u]) for u in own) < PULSE_MIN_LEAK:
+        return None
+    # the path fit needs every neighbour's reading: one without counts as at the room's temperature (no pull)
+    Tf = {j: ([v if v is not None else T[rid][k] for k, v in enumerate(T[j])] if j != rid else T[j]) for j in T}
+    Pk = pulse_shapes(comp_on, rm0.leak_pulse_tau_h * 60) if (rm0.leak_pulse and comp_on is not None) else None
+
+    def score():
+        tr = validate(m, ts, T, out, sun, Y, splits, L, every_min=60, comp_on=comp_on, train_span=True, only=rid)[rid]
+        ho = validate(m, ts, T, out, sun, Y, splits, L, every_min=60, comp_on=comp_on, only=rid)[rid]
+        if tr["model_rmse_F"] is None or ho["model_rmse_F"] is None:
+            return None
+        n1, n2 = tr["n"], ho["n"]
+        return tr["model_rmse_F"], ho["model_rmse_F"], ((n1 * tr["model_rmse_F"] ** 2 + n2 * ho["model_rmse_F"] ** 2) / (n1 + n2)) ** 0.5
+
+    base = score()
+    if base is None:
+        return None
+    best = None
+    for tau in AFTER_TAUS_MIN:
+        Ak = after_series(Y, {u: L[u] for u in own}, tau)
+        cand, _ = refine_paths(rid, rm0, Tf, out, sun, Y, L, splits[rid], tau_h=rm0.mass_tau_h, Pk=Pk,
+                               pulse_tau_min=rm0.leak_pulse_tau_h * 60, Ak=Ak, after_tau_min=tau)
+        if not cand.leak_after or not any(v > 0 for v in cand.leak_after.values()):
+            continue
+        m.rooms[rid] = cand
+        sc = score()
+        m.rooms[rid] = rm0
+        if sc and sc[0] <= base[0] * (1 + PULSE_MAX_WORSE) and sc[1] <= base[1] * (1 + PULSE_MAX_WORSE) \
+                and sc[2] <= base[2] * (1 - PULSE_MIN_GAIN) and (best is None or sc[2] < best[0][2]):
+            best = (sc, tau, cand)
+    info = {"kept": best is not None, "base_train_holdout_rmse_F": [round(base[0], 3), round(base[1], 3)]}
+    if best:
+        sc, tau, cand = best
+        m.rooms[rid] = cand
+        info.update({"tau_min": tau, "leak_after": cand.leak_after, "with_train_holdout_rmse_F": [round(sc[0], 3), round(sc[1], 3)]})
+    return info
+
+
 def refine_mass(rid: str, rm: hm.RoomModel, *args, **kw):
     """Every room's mass state, refined from its one-state paths fit `rm`: its time constant is the one of
     MASS_TAUS_H whose paths fit best, and how strongly the air trades heat with it (mass_k) starts at 0 and is pulled
@@ -639,7 +729,7 @@ def refine_mass(rid: str, rm: hm.RoomModel, *args, **kw):
 
 
 def fit(rows: list, layout: dict, window: int = 30, stride: int = 10, holdout: float = 0.25, lam: float = 1e-3,
-        paths: bool = True, mass: bool = True, pulse: bool = True, uncertainty: bool = True):
+        paths: bool = True, mass: bool = True, pulse: bool = True, uncertainty: bool = True, after: bool = True):
     """-> (HouseModel, report). layout: {"rooms": {id: {"units": [...], "neighbors": [...]}},
     "units": {id: {"sensor_rooms": [...] (optional: detected when missing), "zone": [...]}}}"""
     rooms, units = list(layout["rooms"]), list(layout["units"])
@@ -828,6 +918,18 @@ def fit(rows: list, layout: dict, window: int = 30, stride: int = 10, holdout: f
             else:
                 report[r]["pulse"] = {"dropped": f"held-out {with_p} vs {without} without it"}
         report["holdout"] = validate(m, ts, T, out, sun, Yv, sp_v, Lk, comp_on=comp_on)
+    if after:
+        changed = False
+        for rid in list(m.rooms):
+            try:
+                info = choose_after(m, rid, ts, T, out, sun, Yv, sp_v, Lk, comp_on)
+            except Exception as e:  # never lose a fit over an optional term
+                info = {"error": f"{type(e).__name__}: {e}"}
+            if info and isinstance(report.get(rid), dict):
+                report[rid]["after"] = info
+                changed |= bool(info.get("kept"))
+        if changed:
+            report["holdout"] = validate(m, ts, T, out, sun, Yv, sp_v, Lk, comp_on=comp_on)
     report["split"] = ts[split].isoformat() if 0 <= split < n else None  # trained before this, tested after
     # How sure each room's parameters are (for the model's scenarios: model.sample).
     unc = {}
@@ -872,6 +974,14 @@ def validate(m: hm.HouseModel, ts, T, out, sun, Y, split, L=None, horizon_min: i
     PS = {r: pulse_shapes(comp_on, rm_.leak_pulse_tau_h * 60) for r, rm_ in m.rooms.items()
           if comp_on is not None and rm_.leak_pulse and rm_.leak_pulse_tau_h > 0}
     lo = 0 if train_span else min(splits.values(), default=n)
+    since_min = {}   # unit id -> per minute, minutes since it last ran (None before), for after-run leaks
+    if any(rm_.leak_after for rm_ in m.rooms.values()):
+        for u, ys in Y.items():
+            s_, row = None, []
+            for y in ys:
+                s_ = 0 if (y and y > 0) else (None if s_ is None else s_ + 1)
+                row.append(s_)
+            since_min[u] = row
     for a in range(lo, n - horizon_min, every_min):
         start = {r: T[r][a] for r in m.rooms if T[r][a] is not None}  # rooms without a reading sit this one out
         if not start:
@@ -884,7 +994,8 @@ def validate(m: hm.HouseModel, ts, T, out, sun, Y, split, L=None, horizon_min: i
             y = {u: sum(Y[u][seg]) / step_min for u in Y}
             lk = {u: sum(v[seg]) / step_min for u, v in (L or {}).items()}
             d = hm.derivative(m, cur, o, hm.mean_sun(sun[seg]), y, lk, masses,
-                              pulse={r: sum(v[seg]) / step_min for r, v in PS.items()} or None)
+                              pulse={r: sum(v[seg]) / step_min for r, v in PS.items()} or None,
+                              after={u: v[k] / 60 for u, v in since_min.items() if v[k] is not None} or None)
             masses = {r: hm.mass_step(m.rooms[r], v, cur[r], step_min / 60) for r, v in masses.items()}
             cur = {r: cur[r] + d.get(r, 0.0) * step_min / 60 for r in cur}
         z = a + horizon_min

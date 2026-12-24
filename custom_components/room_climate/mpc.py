@@ -591,6 +591,10 @@ class ShadowPlanner:
         dt_h = 0.0 if last is None else max(0.0, min(0.5, (now - last).total_seconds() / 3600))
         self._comp_at = now
         self.comp["h"] = self.comp.get("h", 0.0) + dt_h if any(a.get("running") for a in actual.values()) else 0.0
+        # hours since each unit last ran (for an after-run leak, model.RoomModel.leak_after); unknown until it has run
+        prev = self.comp.get("since") or {}
+        self.comp["since"] = {u: (0.0 if a.get("running") else (None if prev.get(u) is None else prev[u] + dt_h))
+                              for u, a in actual.items()}
 
     def _follow_lag(self, now, temps, actual):
         """Each unit's effective output now: its estimated output (running or not, and how hard from its setpoint gap)

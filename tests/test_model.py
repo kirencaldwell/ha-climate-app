@@ -203,6 +203,26 @@ def test_units_on_their_thermostat_are_left_alone_and_set_the_mode():
     assert "ms" not in p.setpoints and "ah" in p.setpoints  # only plans the unit it can command
 
 
+def test_after_run_leak_fades_with_time_since_the_unit_ran_and_needs_the_unit_idle_in_heat():
+    """leak_after adds leak_after * exp(-h since its unit ran / tau) per unit of leak drive; step tracks the hours since
+    each unit ran in comp["since"] (a new dict each step); a unit fully off leaks nothing, after-run or not."""
+    import math
+    m = hm.HouseModel()
+    m.rooms["r"] = hm.RoomModel(loss=0.0, leak={"a": 2.0}, leak_after={"a": 20.0}, leak_after_tau_h=1 / 3)
+    m.units["a"] = hm.UnitModel(sensor_rooms=["r"])
+    m.units["b"] = hm.UnitModel(sensor_rooms=[])
+    lk = {"a": 1.0}
+    d0 = hm.derivative(m, {"r": 65.0}, 40.0, 0.0, {"a": 0.0, "b": 1.0}, lk)["r"]
+    d1 = hm.derivative(m, {"r": 65.0}, 40.0, 0.0, {"a": 0.0, "b": 1.0}, lk, after={"a": 0.0})["r"]
+    d2 = hm.derivative(m, {"r": 65.0}, 40.0, 0.0, {"a": 0.0, "b": 1.0}, lk, after={"a": 1 / 3})["r"]
+    assert abs(d0 - 2.0) < 1e-9 and abs(d1 - 22.0) < 1e-9 and abs(d2 - (2.0 + 20.0 * math.exp(-1))) < 1e-9
+    off = hm.derivative(m, {"r": 65.0}, 40.0, 0.0, {"a": 0.0, "b": 1.0}, {"a": 0.0}, after={"a": 0.0})["r"]
+    assert abs(off) < 1e-9
+    comp = {"h": 0.0, "since": {"a": 0.0, "b": None}}
+    shared = comp["since"]
+    hm.step(m, {"r": 65.0}, 40.0, 0.0, {"a": "heat", "b": "off"}, {"a": 60.0, "b": None}, {}, 0.25, comp=comp)
+    assert abs(comp["since"]["a"] - 0.25) < 1e-9 and comp["since"]["b"] is None and shared == {"a": 0.0, "b": None}
+
 if __name__ == "__main__":
     import traceback
     fns = [f for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
