@@ -2085,7 +2085,7 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
         hass.async_create_task(mgr.async_fit())
         connection.send_result(msg["id"], {"started": True})
 
-    for fn in (ws_get, ws_set_room, ws_set_control, ws_set_settings, ws_log_client, ws_model, ws_model_history, ws_room_history, ws_opening_save, ws_rename, ws_opening_confirm, ws_opening_delete, ws_metrics, ws_note_add, ws_note_remove, ws_overlay_place, ws_overlay_unplace, ws_fit_model, ws_reload_ml,
+    for fn in (ws_get, ws_set_room, ws_set_control, ws_set_settings, ws_log_client, ws_model, ws_model_history, ws_room_history, ws_opening_save, ws_rename, ws_opening_confirm, ws_opening_delete, ws_metrics, ws_note_add, ws_note_remove, ws_overlay_place, ws_overlay_unplace, ws_fit_model, ws_reload_ml, ws_opening_link,
                ws_experiment_start, ws_experiment_stop):
         websocket_api.async_register_command(hass, fn)
 
