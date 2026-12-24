@@ -1955,12 +1955,14 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
         await mgr.async_save()
         connection.send_result(msg["id"], mgr.snapshot())
 
-    @websocket_api.websocket_command({"type": f"{DOMAIN}/opening_link", vol.Required("id"): str,
+    @websocket_api.websocket_command({"type": f"{DOMAIN}/opening_link", vol.Required("opening"): str,
                                       vol.Required("entity"): vol.Any(None, vol.Match(r"^(binary_sensor|input_boolean|cover)\.[a-z0-9_]+$"))})
     @websocket_api.async_response
     async def ws_opening_link(hass, connection, msg):
-        """Tie a door to a contact sensor (None: untie): its state then follows the sensor (Manager._sync_doors)."""
-        o = next((x for x in mgr.data.get("openings", []) if x["id"] == msg["id"]), None)
+        """Tie a door to a contact sensor (None: untie): its state then follows the sensor (Manager._sync_doors).
+        The door is `opening` (its id): a websocket message's own "id" is the message number, so a door id there made
+        every call an invalid command (12-24: the first door sensors could not be linked)."""
+        o = next((x for x in mgr.data.get("openings", []) if x["id"] == msg["opening"]), None)
         if o is None or o.get("kind") != "door":
             connection.send_error(msg["id"], "not_found", "no door with that id")
             return
