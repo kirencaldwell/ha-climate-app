@@ -623,6 +623,10 @@ class Manager:
         if len(set(modes)) == 1 and modes[0] in ("heat", "cool"):
             # How long it's been in this mode isn't known: no minimum-time hold, just the usual switch confirmation.
             self.house = core.HouseState(modes[0], None)
+            # the joint planner keeps its own house mode: give it the same, or it starts from "off" and only leaves it
+            # when heating beats doing nothing by its switch margin (12-23 19:21: stuck "off" at 101 vs heat 107)
+            if getattr(self, "shadow", None) is not None and self.shadow.jhouse.mode not in ("heat", "cool"):
+                self.shadow.jhouse = core.HouseState(modes[0], None)
             for u in ours:
                 st = self.states.get(u.id, core.UnitState())
                 self.states[u.id] = core.UnitState(modes[0], now, modes[0], st.active)
