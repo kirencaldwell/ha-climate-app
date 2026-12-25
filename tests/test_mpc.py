@@ -318,6 +318,38 @@ def test_changing_what_a_unit_is_doing_now_costs_something():
     assert abs(cost((start, "heat", coming), detail) - cost(None, detail)) < 1e-9  # doing now what the last plan had next: free
 
 
+def test_a_scheduled_change_once_due_costs_to_put_off_again_and_keeps_its_due_time():
+    import joint
+    truth, rooms, units, s = _house()
+    start = datetime.fromisoformat("2026-10-16T03:00:00-07:00")
+    w = coupled.Weather(start, 2, mean=50, seed=5)
+    temps = {r.id: 66.0 for r in rooms}
+    house = core.HouseState("heat", start - timedelta(hours=3))
+    running = {u.id: False for u in units}
+    later = {"air_handler": ["sp@-8", "sp@+0", "sp@+0", "sp@+0", "sp@+0", "sp@+0"]}   # "idle now, heat next block"
+    now_ = {"air_handler": ["sp@+0"] * 6}
+    harder = {"air_handler": ["sp@+1.5"] * 6}
+    def cost(due, pattern, at, commit=5.0):
+        pl = joint.JointPlanner()
+        pl.js.commit_cost = commit
+        pl.due = due
+        return pl.plan(truth, rooms, units, temps, at, house, running, w.outdoor, w.sun, s, fixed_pattern=pattern, fixed_mode="heat").cost
+    due = {"air_handler": ("sp@+0", start + timedelta(minutes=15))}
+    t_due = start + timedelta(minutes=20)
+    assert abs(cost(due, later, start) - cost({}, later, start)) < 1e-9          # not due yet: no fee
+    assert abs(cost(due, later, t_due) - cost({}, later, t_due) - 5.0) < 1e-9    # due and put off again: the fee
+    assert abs(cost(due, now_, t_due) - cost({}, now_, t_due)) < 1e-9            # carried out: no fee
+    assert abs(cost(due, harder, t_due) - cost({}, harder, t_due)) < 1e-9        # a harder push carries it out too
+    assert abs(cost(due, later, t_due, commit=0.0) - cost({}, later, t_due, commit=0.0)) < 1e-9   # off by default
+    # the due time survives replans that keep the change planned, and is dropped when the plan drops it
+    pl = joint.JointPlanner()
+    pl.due = dict(due)
+    pl._update_due(start + timedelta(minutes=5), later, pl.js)
+    assert pl.due["air_handler"] == due["air_handler"]
+    pl._update_due(start + timedelta(minutes=10), {"air_handler": ["sp@-8"] * 6}, pl.js)
+    assert pl.due == {}
+
+
 def test_readiness_can_skip_named_rooms_live_score_checks_only():
     truth, rooms, units, s = _house()
     sh = mpc.ShadowPlanner()

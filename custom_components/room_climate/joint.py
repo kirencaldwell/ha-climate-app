@@ -77,6 +77,19 @@ class JointSettings:
     energy_cost: float = 0.02  # per hour of full output
     aim_weight: float = 0.1
     terminal_h: float = 0.5
+    # After the searched blocks, roll the house on for tail_min with every unit simply holding its rooms' target (a plain
+    # thermostat) and count that stretch's comfort and starts too: what a plan leaves behind (a room cold, or warm from a burst
+    # about to drain away) then costs it. Without it anything past the horizon is free, so a start planned just before the end
+    # keeps looking cheaper than one now and slides at every replan (12-23 21:00-21:50 replay: Davis's Room 2.5-3.4 F cold,
+    # priority 10, every plan "start in 30 min"). 0: off.
+    tail_min: int = 0
+    tail_weight: float = 1.0
+    tail_policy: str = "target"
+    # A change a plan schedules for its next block becomes DUE then; later plans that keep it keep that due time, and once it is
+    # due a plan that still hasn't made it pays this. Replanning every few minutes re-anchors "next block" at each replan, so a
+    # near-tie between "now" and "in 15 min" is otherwise put off indefinitely (12-24 22:00-22:30 live: Davis's Room 2.5 F cold at
+    # priority 10, every plan "idle now, heat next block"). Dropping the change from the plan drops the commitment. 0: off.
+    commit_cost: float = 0.0   # in the tail: "target" (every unit holds its rooms' target) or "last" (the plan's last block held on)
     switch_cost: float = 3.0
     switch_margin: float = 0.15
     wake_start_prob: float = 0.0  # chance that switching a unit from fully off back on starts its compressor in the next minutes
@@ -113,6 +126,7 @@ class JointPlanner:
     def __init__(self, js: JointSettings = None):
         self.js = js or JointSettings()
         self.prev = None  # (time, mode, {unit: [option label per block]}) of the last plan, for warm starts
+        self.due = {}  # unit id -> (option label, when it is due): a change the plans have scheduled (JointSettings.commit_cost)
 
     # -- helpers --
     def _options(self, m, u, fan_units, setpoint=False):
@@ -132,7 +146,8 @@ class JointPlanner:
     def plan(self, m: hm.HouseModel, rooms: list, units: list, temps: dict, now: datetime, house: core.HouseState,
              running: dict, outdoor, sun_at, settings: core.Settings = core.Settings(), ignore=(), fixed=None,
              lagged=None, fans=None, masses=None, offsets=None, leak_scale=None, effect_scale=None,
-             unit_temps=None, comp=None, fixed_pattern=None, fixed_mode=None, learned=None, scenarios=None) -> JointPlan:
+             unit_temps=None, comp=None, fixed_pattern=None, fixed_mode=None, learned=None, scenarios=None,
+             doors=None) -> JointPlan:
         """`fixed_pattern` (unit id -> option labels per block, e.g. a previous plan's `pattern`): evaluate just that pattern in
         `fixed_mode` (default the house's mode) and return its cost, with no search (to compare register / door configurations
         cheaply). A label "run1" means a unit's first run option.
@@ -156,6 +171,11 @@ class JointPlanner:
                   and r.id not in ignore]
         tw = {r.id: [(core.target_temp(r, t), core.room_priority(r, t)) for t in times] for r in scored}
         end_w = [2.0 if (times[-1] - t).total_seconds() < js.terminal_h * 3600 else 1.0 for t in times]
+        n_tail = max(0, js.tail_min // js.step_min) if learned is None else 0
+        t_times = [times[-1] + timedelta(minutes=js.step_min * (i + 1)) for i in range(n_tail)]
+        t_out = [outdoor(t) if callable(outdoor) else outdoor for t in t_times]
+        t_sun = [hm.as_sun(sun_at(t) if callable(sun_at) else sun_at) for t in t_times]
+        t_tw = {r.id: [(core.target_temp(r, t), core.room_priority(r, t)) for t in t_times] for r in scored}
         known = [u for u in units if u.id in m.units and u.id not in fixed]
         fan_units = {x.strip() for x in settings.fan_units.split(",")}
         def lab_of(o):
@@ -182,11 +202,25 @@ class JointPlanner:
             # The fee is for changing course, not for carrying out a change the last plan already had coming next: the
             # plans re-run every few minutes, so a change charged now but free one block later would be put off forever
             # (12-23 21:07-21:40: Davis's Room 2.5 F cold, every plan "heat in 15 min").
+            fee = 0.0
+            d = self.due.get(uid) if js.commit_cost > 0 else None
+            if d is not None and now >= d[1] and not honours(lab, d[0]):
+                fee += js.commit_cost
             prev = cmd_now.get(uid)
             if prev is None or prev == lab or cmd_next.get(uid) == lab:
-                return 0.0
+                return fee
             cls = lambda x: "run" if x.startswith("run") else "sp" if x.startswith("sp@") else x
-            return js.hold_class_cost if cls(prev) != cls(lab) else js.hold_detail_cost
+            return fee + (js.hold_class_cost if cls(prev) != cls(lab) else js.hold_detail_cost)
+
+        def honours(lab, due_lab):
+            """Does option `lab` carry out the due change `due_lab`? The same option, or (setpoint options, a unit that
+            was to heat or cool) one that pushes at least as hard in the house mode."""
+            if lab == due_lab:
+                return True
+            if lab.startswith("sp@") and due_lab.startswith("sp@") and house.mode in ("heat", "cool"):
+                a, b = float(lab[3:]), float(due_lab[3:])
+                return a >= b if house.mode == "heat" else a <= b
+            return False
         zone = {u.id: [r for r in scored if r.unit == u.id] for u in known}
         evals = [0]
         cache = {}
@@ -295,10 +329,31 @@ class JointPlanner:
                         continue
                     tr, ou, run = hm.rollout(mm, cur, bmodes, sps, run, outdoor_seq[a:b], sun_seq[a:b], dt_h, 1, lag,
                                              None, fans=fan_now, masses=mass, offsets=offs, leak_scale=leak_scale,
-                                             effect_scale=effect_scale, comp=comp_state)
+                                             effect_scale=effect_scale, comp=comp_state, doors=doors)
                     traj += tr
                     outs += ou
                     cur = tr[-1]
+                if n_tail and learned is None and js.tail_policy == "last":
+                    tr, ou, run = hm.rollout(mm, cur, bmodes, sps, run, t_out, t_sun, dt_h, 1, lag, None, fans=fan_now,
+                                             masses=mass, offsets=offs, leak_scale=leak_scale, effect_scale=effect_scale,
+                                             comp=comp_state, doors=doors)
+                    traj, outs = traj + tr, outs + ou
+                elif n_tail and learned is None:
+                    sps, bmodes = {}, dict(modes_by_unit)
+                    k_ = n_tail // 2
+                    for u in known:
+                        z = zone[u.id]
+                        w_ = sum(t_tw[r.id][k_][1] for r in z) if z else 0.0
+                        tgt_u = (sum(t_tw[r.id][k_][0] * t_tw[r.id][k_][1] for r in z) / w_ if w_ > 0 else
+                                 sum(t_tw[r.id][k_][0] for r in z) / len(z) if z else None)
+                        sps[u.id] = None if tgt_u is None else core.to_grid(max(u.min_setpoint, min(u.max_setpoint, tgt_u)))
+                        if tgt_u is None:
+                            bmodes[u.id] = "off"
+                    sps.update({uid: f[1] for uid, f in fixed.items()})
+                    tr, ou, run = hm.rollout(mm, cur, bmodes, sps, run, t_out, t_sun, dt_h, 1, lag, None, fans=dict(fans or {}),
+                                             masses=mass, offsets=offs, leak_scale=leak_scale, effect_scale=effect_scale,
+                                             comp=comp_state, doors=doors)
+                    traj, outs = traj + tr, outs + ou
                 return traj, outs, first_sp, first_fan, block_cmds
 
             traj, outs, first_sp, first_fan, block_cmds = sim(m, offsets, masses)
@@ -319,16 +374,17 @@ class JointPlanner:
             def cost_of(traj, outs):
                 c = 0.0
                 for i, tk in enumerate(traj):
+                    tail = i >= n_steps
                     for r in scored:
-                        tgt, w = tw[r.id][i]
+                        tgt, w = t_tw[r.id][i - n_steps] if tail else tw[r.id][i]
                         t = tk[r.id]
                         aim = js.aim_weight * w * (t - (tgt - settings.aim_offset)) ** 2
-                        c += (optimizer.band_cost(t, tgt, w, settings) + aim) * dt_h * end_w[i]
+                        c += (optimizer.band_cost(t, tgt, w, settings) + aim) * dt_h * (js.tail_weight if tail else end_w[i])
                     c += js.energy_cost * sum(abs(y) for y in outs[i].values()) * dt_h
                 on = {uid: run_now.get(uid, False) for uid in m.units}
                 comp_on = any(on.values())
                 thr = LEARNED_ON if learned is not None else 1e-9
-                for i in range(n_steps):
+                for i in range(len(outs)):
                     now_on = {uid: abs(outs[i].get(uid, 0.0)) > thr for uid in m.units}
                     for uid in m.units:
                         if now_on[uid] and not on[uid]:
@@ -361,7 +417,7 @@ class JointPlanner:
                 p = pattern[u.id]
                 c += js.change_cost * sum(1 for x, y in zip(p, p[1:]) if x != y)
                 c += hold(u.id, labels_for(mode)[u.id][p[0]])
-            cache[key] = (c, traj, first_sp, first_fan)
+            cache[key] = (c, traj[:n_steps], first_sp, first_fan)   # the tail is costed, not shown
             return cache[key]
 
         # -- modes to compare (same rules as optimizer.plan) --
@@ -426,11 +482,25 @@ class JointPlanner:
         comfort /= max(1, len(traj))
         pattern = {uid: [labels_for(best)[uid][i] for i in p] for uid, p in pat.items()}
         self.prev = (now, best, pattern)
+        self._update_due(now, pattern, js)
         others = ", ".join(f"{md} {v['cost']:.2f}" for md, v in by_mode.items() if md != best)
         return JointPlan(best, dict(fsp), c, by_mode, {r.id: [round(t[r.id], 2) for t in traj] for r in scored},
                          f"{best}: cost {c:.2f}" + (f" (vs {others})" if others else ""), {}, round(comfort, 3), dict(fsp),
                          {u: (None if f == "sleep" else f) for u, f in ffan.items()}, pattern, js.step_min, evals[0],
                          {u: f == "sleep" for u, f in ffan.items() if f == "sleep"})
+
+    def _update_due(self, now, pattern, js):
+        due = {}
+        for uid, p in pattern.items():
+            if len(p) < 2:
+                continue
+            old = self.due.get(uid)
+            if old is not None and p[0] != old[0] and old[0] in p[1:]:
+                due[uid] = old                                   # still planned, not done yet: keep its due time
+            elif p[1] != p[0]:
+                t = now + timedelta(minutes=js.block_min[0])
+                due[uid] = (p[1], min(t, old[1]) if (old is not None and old[0] == p[1]) else t)
+        self.due = due
 
     def _search(self, mode, known, opts, nb, evaluate, zone, tw, rng, house, now, label, temps):
         js = self.js

@@ -17,6 +17,29 @@ import model as hm  # noqa: E402
 import observer  # noqa: E402
 
 
+def local_rows(logdir: str, hours: float) -> list:
+    import glob, gzip, json
+    from datetime import timedelta
+    newest = []
+    for f in sorted(glob.glob(os.path.join(logdir, "20*.jsonl*"))):
+        newest.append(f)
+    rows = []
+    for f in newest[-(int(hours // 24) + 2):]:
+        op = gzip.open if f.endswith(".gz") else open
+        with op(f, "rt") as fh:
+            rows += [json.loads(x) for x in fh if x.startswith("{")]
+    rows.sort(key=lambda r: r["t"])
+    cut = (datetime.fromisoformat(rows[-1]["t"]) - timedelta(hours=hours)).isoformat()
+    return [r for r in rows if r["t"] >= cut]
+
+
+def pick(c: dict, rooms):
+    if not rooms:
+        return c
+    keep = set(rooms.split(","))
+    return {k: {r: v for r, v in by.items() if r in keep} for k, by in c.items()}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--hours", type=float, default=48)
@@ -32,15 +55,29 @@ def main():
     ap.add_argument("--no-effect", action="store_true")
     ap.add_argument("--no-leak", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="only the summary line")
+    ap.add_argument("--logdir", help="read the minute logs from this local folder (all days in range) instead of over SSH")
+    ap.add_argument("--corr-rooms", help="comma list: apply corrections to these rooms only when scoring")
+    ap.add_argument("--model", help="a model JSON file instead of the live fitted model")
+    ap.add_argument("--set", action="append", default=[], help="unit.attr=val override on the model, e.g. minisplit_2.k1=0.1")
+    ap.add_argument("--split", action="store_true", help="drift from quiet windows only, gains from run windows only")
+    ap.add_argument("--quiet-after", type=float, default=40.0)
     a = ap.parse_args()
-    m = hm.HouseModel.from_dict(cf.call({"type": "room_climate/model"})[0]["model"])
-    rows = w.rows_since(a.hours)
+    import json
+    md = json.load(open(a.model)) if a.model else cf.call({"type": "room_climate/model"})[0]["model"]
+    for kv in a.set:
+        k, v = kv.split("=")
+        uid, attr = k.split(".", 1)
+        md["units"][uid][attr] = float(v)
+    m = hm.HouseModel.from_dict(md)
+    rows = local_rows(a.logdir, a.hours) if a.logdir else w.rows_since(a.hours)
     obs = observer.Observer(scale_std=a.scale_std, offset_std=a.offset_std, d_max=a.d_max, forget_h=a.forget_h, noise=a.noise,
-                            offsets_on=not a.no_offsets, effect_on=not a.no_effect, leak_on=not a.no_leak)
+                            offsets_on=not a.no_offsets, effect_on=not a.no_effect, leak_on=not a.no_leak,
+                            split=a.split, quiet_after_min=a.quiet_after)
     if a.zone_only:
         obs.zones = {r["id"]: r.get("unit") for r in cf.state()["rooms"] if r.get("unit")}
     outdoor = None
     scored = []  # open predictions: {"t0", "raw", "cor", "corr", ...}
+    sit = {}  # Davis's Room: (situation, horizon) -> [(raw_err, corrected_err)]
     errs = {}  # (room, horizon) -> [(raw_err, corrected_err, nochange_err)]
     for k, r in enumerate(rows):
         outdoor = r.get("outdoor") if r.get("outdoor") is not None else outdoor
@@ -66,6 +103,7 @@ def main():
                     p["cor"], _, _ = hm.step(m, p["cor"], outdoor, sun, modes, sps, ran, span / n, p["l2"], hold=True,
                                              fans=fans, masses=p["m2"], **p["corr"])
                 p["t"] = now
+                p["ran"].update(u for u, on in ran.items() if on)
                 age = (now - p["t0"]).total_seconds() / 60
                 for h in (30, 60, 120):
                     if h not in p["done"] and age >= h:
@@ -74,11 +112,14 @@ def main():
                             if rid in p["start"]:
                                 errs.setdefault((rid, h), []).append((p["raw"][rid] - real, p["cor"][rid] - real,
                                                                       p["start"][rid] - real))
+                                if rid == "bedroom_3":
+                                    tag = "ran" if "minisplit_2" in p["ran"] else ("quiet" if p["q0"] else "after-run")
+                                    sit.setdefault((tag, h), []).append((p["raw"][rid] - real, p["cor"][rid] - real))
             scored[:] = [p for p in scored if len(p["done"]) < 3]
             if k % 10 == 0 and temps:
                 st = {rid: t for rid, t in temps.items() if rid in m.rooms}
-                scored.append({"t0": now, "t": now, "start": dict(st), "raw": dict(st), "cor": dict(st), "done": set(),
-                               "l1": {}, "l2": {}, "m1": {}, "m2": {}, "corr": obs.corrections()})
+                scored.append({"t0": now, "t": now, "start": dict(st), "raw": dict(st), "cor": dict(st), "done": set(), "ran": set(), "q0": "minisplit_2" in obs.last_run and now - obs.last_run["minisplit_2"] >= obs.quiet_after,
+                               "l1": {}, "l2": {}, "m1": {}, "m2": {}, "corr": pick(obs.corrections(), a.corr_rooms)})
         obs.update(m, now, temps, actual, outdoor, sun, None, {})
         if not a.score and k % a.every == 0 and k:
             st = obs.to_state()
@@ -103,6 +144,11 @@ def main():
             print(f"B3 120min {b3[120][0][1]:.2f}->{b3[120][0][2]:.2f} | kitchen 120min {kit[120][0]:.2f}->{kit[120][1]:.2f} | " + " | ".join(
                 f"mean@{h} {sum(x for x, _, _ in v) / len(v):.3f}->{sum(y for _, y, _ in v) / len(v):.3f}" for h, v in sorted(tot.items())))
             return
+        print("\nDavis's Room by situation (pred - real): rmse raw -> corrected, mean raw -> corrected")
+        for (tag, h), v in sorted(sit.items()):
+            n = len(v)
+            print(f"  {tag:10s} {h:4d} min  rmse {(sum(x*x for x, _ in v)/n)**.5:5.2f} -> {(sum(y*y for _, y in v)/n)**.5:5.2f}"
+                  f"   bias {sum(x for x, _ in v)/n:+5.2f} -> {sum(y for _, y in v)/n:+5.2f}  n={n}")
         for h, v in sorted(tot.items()):
             print(f"  mean over rooms @ {h:3d} min: raw {sum(x for x, _, _ in v) / len(v):.3f}  corrected {sum(y for _, y, _ in v) / len(v):.3f}  nothing-changes {sum(z for _, _, z in v) / len(v):.3f}")
     st = obs.to_state()

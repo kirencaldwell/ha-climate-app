@@ -740,6 +740,9 @@ class ShadowPlanner:
         js.block_min = core.block_minutes(getattr(settings, "joint_block_min", ""), joint.JointSettings.block_min)
         js.sp_levels = core.float_list(getattr(settings, "joint_sp_levels", ""), joint.JointSettings.sp_levels)
         js.setpoint_actuator = settings.setpoint_actuator
+        js.tail_min = getattr(settings, "joint_tail_min", 0)
+        js.tail_policy = getattr(settings, "joint_tail_policy", "target")
+        js.commit_cost = getattr(settings, "joint_commit_cost", 0.0)
         self.auto_hvac = settings.auto_hvac
         running = {u: bool(a.get("running")) for u, a in actual.items()}
         kw = dict(ignore=set(ignore), fixed=fixed, lagged=dict(self.lagged), fans={u: a.get("fan") for u, a in actual.items()},

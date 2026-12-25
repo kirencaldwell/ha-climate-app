@@ -61,7 +61,8 @@ class Observer:
     def __init__(self, window_min: int = 20, every_min: int = 5, forget_h: float = 12.0, noise: float = 0.8,
                  scale_std: float = 0.3, offset_std: float = 0.25, d_max: float = 1.0, s_min: float = 0.25,
                  s_max: float = 3.0, min_coeff: float = 1.5, min_leak: float = 0.5,
-                 offsets_on: bool = True, leak_on: bool = False, effect_on: bool = True, naive: bool = False):
+                 offsets_on: bool = True, leak_on: bool = False, effect_on: bool = True, naive: bool = False,
+                 split: bool = False, quiet_after_min: float = 40.0):
         self.window = timedelta(minutes=window_min)
         self.every = timedelta(minutes=every_min)
         self.forget = math.exp(-(every_min / 60) / forget_h)  # per update; data older than forget_h fades
@@ -75,6 +76,13 @@ class Observer:
         # leak_on is off by default: learning the leak's scale helped in the simulator but made Bedroom 3's real
         # predictions worse in a causal replay of 40 h of the real log (tools/observer_replay.py --score), so the leak's
         # shape isn't just a scale. The defaults above (priors, bounds) were chosen on that same replay.
+        # split: the drift is learned only from quiet windows (none of the room's own units ran in the window or in the
+        # quiet_after_min before it) and the gains only from windows where they acted, with the drift held at its quiet
+        # value. Fitted jointly, a run's shape error (a burst the model times or sizes wrong) lands in the drift too, and
+        # the drift then applies all night: 12-24, Davis's Room pinned at offset -1, gain 3.
+        self.split, self.quiet_after = split, timedelta(minutes=quiet_after_min)
+        self.last_run: dict = {}  # unit id -> when it was last seen running
+        self.first_seen = None
         self.zones: dict = {}  # room id -> the unit that serves it; when given, only that unit's gain is learned for the room
         self.offsets: dict = {}  # room id -> F/h
         self.leak_scale: dict = {}  # room id -> multiplier
@@ -107,7 +115,13 @@ class Observer:
         sps = {u: a.get("setpoint") for u, a in actual.items()}
         ran = {u: bool(a.get("running")) for u, a in actual.items()}
         fans = {u: a.get("fan") for u, a in actual.items()}
+        if self.first_seen is None:
+            self.first_seen = now
+        for u, on in ran.items():
+            if on:
+                self.last_run[u] = now
         for rec in self.records:
+            rec["ran"].update(u for u, on in ran.items() if on)
             span = (now - rec["t"]).total_seconds() / 3600
             n = max(1, int(span * 60 / 2 + 0.999))  # steps of at most 2 min (ticks can be sparse)
             for _ in range(n if span > 0 else 0):
@@ -126,7 +140,9 @@ class Observer:
                                      "lagged": dict(lagged or {}), "masses": dict(masses or {}),
                                      "offsets": dict(self.offsets), "leak_scale": dict(self.leak_scale),
                                      "effect_scale": {r: dict(by) for r, by in self.effect_scale.items()},
-                                     "contrib": {}, "comp": dict(comp) if comp is not None else None})
+                                     "contrib": {}, "comp": dict(comp) if comp is not None else None,
+                                     "ran": {u for u, on in ran.items() if on}, "last_run": dict(self.last_run),
+                                     "seen": now - self.first_seen})
         # a long gap in the readings (a restart) makes the open predictions unfair: drop them
         while self.records and now - self.records[0]["t0"] > 3 * self.window:
             self.records.popleft()
@@ -173,6 +189,9 @@ class Observer:
                 base = v / w_h / s0 if s0 > 1e-6 else 0.0
                 x.append(base)
                 y += (s0 - 1.0) * base
+            if self.split:
+                self._learn_split(rid, keys, x, y, rec)
+                continue
             if self.offsets_on:
                 x.append(1.0)
             st = self.stats.get(rid)
@@ -194,6 +213,49 @@ class Observer:
                     self.effect_scale.setdefault(rid, {})[uid] = s
             if self.offsets_on:
                 self.offsets[rid] = max(-self.d_max, min(self.d_max, theta[-1]))
+
+    def _quiet(self, keys: tuple, rec: dict) -> bool:
+        """None of the room's own units ran in the window or in the quiet_after before it (as far as we have seen)."""
+        units = [u for k, u in keys if k == "unit"]
+        if any(u in rec.get("ran", ()) for u in units):
+            return False
+        if rec.get("seen", timedelta(0)) < self.quiet_after and any(u not in rec.get("last_run", {}) for u in units):
+            return False  # just started: we don't know when it last ran
+        lr = rec.get("last_run", {})
+        return all(u not in lr or rec["t0"] - lr[u] >= self.quiet_after for u in units)
+
+    def _ridge(self, name: str, keys: tuple, x: list, y: float, prec: list) -> list:
+        st = self.stats.get(name)
+        n = len(x)
+        if st is None or st["keys"] != keys or len(st["b"]) != n:
+            st = self.stats[name] = {"keys": keys, "A": [[0.0] * n for _ in range(n)], "b": [0.0] * n}
+        f, inv = self.forget, 1.0 / self.noise ** 2
+        for i in range(n):
+            st["b"][i] = st["b"][i] * f + x[i] * y * inv
+            for j in range(n):
+                st["A"][i][j] = st["A"][i][j] * f + x[i] * x[j] * inv
+        a = [[st["A"][i][j] + (prec[i] if i == j else 0.0) for j in range(n)] for i in range(n)]
+        return _solve(a, st["b"])
+
+    def _learn_split(self, rid: str, keys: tuple, x: list, y: float, rec: dict):
+        """y: the window's error rate against the uncorrected model; x: each gain's expected contribution (F/h)."""
+        if self.offsets_on and self._quiet(keys, rec):
+            th = self._ridge(rid + "|drift", (("drift", None),), [1.0], y - sum(xi * (self._gain(rid, k) - 1.0)
+                                                                         for xi, k in zip(x, keys)), [self.offset_prec])
+            self.offsets[rid] = max(-self.d_max, min(self.d_max, th[0]))
+        if keys and any(abs(xi) >= 0.05 for xi in x):
+            th = self._ridge(rid, keys, x, y - (self.offsets.get(rid, 0.0) if self.offsets_on else 0.0),
+                             [self.scale_prec] * len(keys))
+            for i, (kind, uid) in enumerate(keys):
+                s = max(self.s_min, min(self.s_max, 1.0 + th[i]))
+                if kind == "leak":
+                    self.leak_scale[rid] = s
+                else:
+                    self.effect_scale.setdefault(rid, {})[uid] = s
+
+    def _gain(self, rid: str, key: tuple) -> float:
+        kind, uid = key
+        return self.leak_scale.get(rid, 1.0) if kind == "leak" else self.effect_scale.get(rid, {}).get(uid, 1.0)
 
     # --- surviving restarts, and reporting ---
     def to_state(self) -> dict:

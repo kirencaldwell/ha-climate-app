@@ -340,7 +340,8 @@ def fan_factor(u: UnitModel, fan) -> float:
 
 def step(m: HouseModel, temps: dict, outdoor, sun: float, mode, setpoints: dict, running: dict, dt_h: float,
          lagged: dict = None, hold: bool = False, fans: dict = None, masses: dict = None, offsets: dict = None,
-         leak_scale: dict = None, contrib: dict = None, effect_scale: dict = None, comp: dict = None):
+         leak_scale: dict = None, contrib: dict = None, effect_scale: dict = None, comp: dict = None,
+         doors: dict = None):
     """Advance one step: (new temps, new running flags, outputs used). Units decide output from their reading at the
     start of the step (as a real inverter does, with a little lag). `mode` is one mode for every unit, or a dict of
     unit id -> mode (what the units are really set to, which may differ). `lagged` (unit id -> effective output) carries
@@ -376,7 +377,7 @@ def step(m: HouseModel, temps: dict, outdoor, sun: float, mode, setpoints: dict,
                  if r.leak_pulse and r.leak_pulse_tau_h > 0}
     since = (comp or {}).get("since") or None
     d = derivative(m, temps, outdoor, sun, outputs, leak_inputs(modes, run2, outputs, m.units), masses, offsets,
-                   leak_scale, dg, effect_scale, pulse, after=since)
+                   leak_scale, dg, effect_scale, pulse, doors=doors, after=since)
     if comp is not None:
         comp["h"] = comp.get("h", 0.0) + dt_h if on else 0.0
         # hours since each unit last ran (a new dict: callers share shallow copies of comp between rollouts)
@@ -403,12 +404,13 @@ def step(m: HouseModel, temps: dict, outdoor, sun: float, mode, setpoints: dict,
 def rollout(m: HouseModel, temps: dict, mode, setpoints: dict, running: dict, outdoor_seq, sun_seq,
             dt_h: float, substeps: int = 1, lagged: dict = None, control=None, fans: dict = None,
             masses: dict = None, offsets: dict = None, leak_scale: dict = None, effect_scale: dict = None,
-            comp: dict = None):
+            comp: dict = None, doors: dict = None):
     """Simulate len(outdoor_seq) steps of dt_h with setpoints held. Returns ([temps after each step], [outputs per step],
     final running flags). `lagged`: see step (updated in place). `control(temps, rates, dt_h)` -> setpoints, when given,
     sets them before every substep instead (an outer loop on the room temperatures; rates are F/h from the last
     substep, None at first). `fans` (unit id -> fan mode) is read every substep, so `control` may change it.
-    `masses`: see step (updated in place). `offsets`, `leak_scale`, `effect_scale`, `comp`: see step."""
+    `masses`: see step (updated in place). `offsets`, `leak_scale`, `effect_scale`, `comp`, `doors` (room id -> how
+    open its door is, 0..1, held over the rollout): see step / derivative."""
     traj, outs = [], []
     run = dict(running)
     h = dt_h / substeps
@@ -420,7 +422,7 @@ def rollout(m: HouseModel, temps: dict, mode, setpoints: dict, running: dict, ou
             before = temps
             temps, run, y = step(m, temps, outdoor_seq[k], sun_seq[k], mode, sps, run, h, lagged, fans=fans,
                                  masses=masses, offsets=offsets, leak_scale=leak_scale, effect_scale=effect_scale,
-                                 comp=comp)
+                                 comp=comp, doors=doors)
             rates = {r: (temps[r] - before[r]) / h for r in temps if before.get(r) is not None}
             for uid, v in y.items():
                 acc[uid] = acc.get(uid, 0.0) + v / substeps

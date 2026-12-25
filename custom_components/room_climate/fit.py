@@ -406,7 +406,8 @@ def mass_series(v: list, tau_h: float) -> list:
 def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: dict, Lk: dict, end: int,
                  horizon: int = OE_HORIZON_MIN, step: int = OE_STEP_MIN, every: int = OE_EVERY_MIN,
                  iters: int = OE_ITERS, tau_h: float = 0.0, Pk: list = None, pulse_tau_min: float = 0.0,
-                 want_cov: bool = False, D: list = None, start: int = 0, keep=None, Ak: dict = None, after_tau_min: float = 0.0):
+                 want_cov: bool = False, D: list = None, start: int = 0, keep=None, Ak: dict = None, after_tau_min: float = 0.0,
+                 rate_keep=None, rate_w: float = 0.0, rate_min: int = 30):
     """Refine one room's parameters (from the slope fit) so that its simulated paths match its readings.
 
     From every `every` minutes of its training part (before `end`), the room is simulated `horizon` minutes ahead the
@@ -420,7 +421,11 @@ def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: 
     report). With `D` (per minute, how open the room's door is, 0..1) the room also gets door terms (RoomModel.door_coupling,
     door_bias). `start`: paths from that minute on (with iters=0: score a held-out part); `keep(minute)`: only paths
     starting where it's true. `Ak` (unit id -> per minute leak drive x exp(-minutes since that unit last ran / after_tau_min),
-    see after_series): the room also gets an after-run leak (RoomModel.leak_after) for its own units."""
+    see after_series): the room also gets an after-run leak (RoomModel.leak_after) for its own units.
+    `rate_keep(minute)` with `rate_w` > 0: also match the room's measured drift (F/h) over the `rate_min`-minute windows
+    starting where it's true (from `start` to `end`): each adds the residual rate_w x (modelled - measured rate), the
+    modelled rate taken at the logged temperatures and inputs. For quiet stretches, where the room drifts on its own:
+    a 2 h path fit dominated by a unit's bursts can get the drift between them wrong (12-24, Davis's Room)."""
     nbrs, us, own = list(rm.coupling), list(rm.heat), list(rm.leak)
     names = (["loss"] + [f"c:{j}" for j in nbrs] + ["solar"] + [f"sun:{k}" for k in hm.WALLS] + ["bias"]
              + [f"h:{u}" for u in us] + [f"k:{u}" for u in us] + [f"l:{u}" for u in own])
@@ -467,6 +472,30 @@ def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: 
             steps.append((o, nb, g, Tr[k + step] if k + step < len(Tr) else None, dk, ga))
         if sum(st[3] is not None for st in steps) >= 3:
             segs.append((Tr[a], Ms[a] if Ms else None, steps))
+    rrows = []  # (phi in `names` order, measured F/h): the drift-rate residuals
+    if rate_keep is not None and rate_w > 0:
+        for a in range(start, max(0, end - rate_min), 5):
+            z = a + rate_min
+            if Tr[a] is None or Tr[z] is None or not rate_keep(a):
+                continue
+            acc, ok = None, True
+            for k in range(a, z):
+                t = Tr[k] if Tr[k] is not None else Tr[a]
+                o = out[k]
+                nb = [T[j][k] for j in nbrs]
+                if o is None or any(v is None for v in nb):
+                    ok = False
+                    break
+                sv = hm.mean_sun(sun[k:k + 1])
+                ph = ([o - t] + [v - t for v in nb] + [sv.get("h", 0.0)] + [sv.get(w, 0.0) for w in hm.WALLS] + [1.0]
+                      + [max(0.0, Ye[u][k] or 0.0) for u in us] + [min(0.0, Ye[u][k] or 0.0) for u in us]
+                      + [Lk[u][k] or 0.0 for u in own] + ([Pk[k]] if Pk is not None else [])
+                      + ([0.0] if tau_h > 0 else []) + [Ak[u][k] for u in aus])
+                if D is not None:
+                    ph += [0.0] * (nb_n + 1)
+                acc = ph if acc is None else [x + y for x, y in zip(acc, ph)]
+            if ok and acc is not None:
+                rrows.append(([x / rate_min for x in acc], (Tr[z] - Tr[a]) * 60.0 / rate_min))
     if not segs:
         return rm, {"paths": 0}
 
@@ -513,6 +542,17 @@ def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: 
                             Hi = H[i]
                             for j in range(i, p):
                                 Hi[j] += Si * S[j]
+        for ph, b in rrows:
+            r = rate_w * (sum(th[j] * ph[j] for j in range(p)) - b)
+            cost += r * r
+            if need_j:
+                for i in range(p):
+                    Si = rate_w * ph[i]
+                    if Si:
+                        gr[i] += Si * r
+                        Hi = H[i]
+                        for j in range(i, p):
+                            Hi[j] += Si * rate_w * ph[j]
         if need_j:
             for i in range(p):
                 for j in range(i):
@@ -568,7 +608,11 @@ def refine_paths(rid: str, rm: hm.RoomModel, T: dict, out: list, sun: list, Ye: 
                        leak_after={u: round(q[f"a:{u}"], 3) for u in aus} if aus else dict(rm.leak_after),
                        leak_after_tau_h=(round(after_tau_min / 60, 4) if any(q[f"a:{u}"] > 0 for u in aus) else 0.0) if aus
                        else rm.leak_after_tau_h)
+    rate_rmse = None
+    if rrows:
+        rate_rmse = round((sum((sum(th[j] * ph[j] for j in range(p)) - b) ** 2 for ph, b in rrows) / len(rrows)) ** 0.5, 3)
     return new, {"paths": len(segs), "iters": it, "path_rmse_slope_fit_F": round((c0 / cnt) ** 0.5, 2),
+                 "rate_rows": len(rrows), "rate_rmse_Fph": rate_rmse,
                  "path_rmse_F": round((c / cnt) ** 0.5, 2), "sse": c, **({"unc": unc} if unc else {})}
 
 

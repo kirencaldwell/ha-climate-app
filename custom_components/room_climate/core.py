@@ -158,6 +158,12 @@ class Settings:
     # The cycling guard (cycle_guard): what every model-run unit must respect, whatever the planner asks. 0 turns
     # each part off. Starts and stops are the compressor's (hvac_action heating/cooling), not commands.
     min_run_min: float = 15.0   # once a unit starts, nothing we send may stop it for this long
+    # The run/rest locks only while the change would start or stop the shared outdoor compressor: stopping one unit while
+    # another keeps the compressor running (or starting one while it runs) costs it no start. Off: lock every unit.
+    min_run_shared: bool = False
+    joint_tail_min: int = 0   # JointSettings.tail_min: after the horizon, roll on this long (costed, not shown); 0 = off
+    joint_tail_policy: str = "target"   # JointSettings.tail_policy
+    joint_commit_cost: float = 0.0   # JointSettings.commit_cost: fee for still putting off a scheduled change once it is due
     min_off_min: float = 10.0   # once it stops, nothing we send may start it for this long
     max_starts_h: int = 3       # and nothing we send may start it a 4th time within an hour
     dont_care_floor: float = 55.0    # the hard limits for a room at weight 0 ("don't care"): only protect the house
@@ -1123,7 +1129,7 @@ def diagnose(unit: Unit, rooms: list[Room], readings: dict[str, tuple[float, dat
 
 def cycle_guard(cmd: "Command", prev: "Optional[Command]", running: bool, run_s: Optional[float],
                 off_s: Optional[float], starts_last_h: int, settings: "Settings", urgent: bool = False,
-                mode_change: bool = False) -> tuple["Command", Optional[str]]:
+                mode_change: bool = False, others_running: bool = False) -> tuple["Command", Optional[str]]:
     """Keep a unit from short cycling: the planner replans every few minutes and can ask a unit to stop just after
     it started, or start just after it stopped. Returns (command to send, why it was changed or None).
 
@@ -1131,8 +1137,10 @@ def cycle_guard(cmd: "Command", prev: "Optional[Command]", running: bool, run_s:
     seen). starts_last_h: compressor starts in the last hour. While locked, only the direction that would change the
     compressor's state is blocked: a running unit may still be pushed harder, a resting one may still be turned down
     or off. `urgent`: a room it serves is past its hard limit on the side this unit fixes (the guard steps aside).
-    `mode_change`: the house is switching heat <-> cool (rare, gated on its own; the guard steps aside)."""
-    if urgent or mode_change or prev is None:
+    `mode_change`: the house is switching heat <-> cool (rare, gated on its own; the guard steps aside).
+    `others_running`: another unit on the shared compressor is running (with Settings.min_run_shared the guard steps aside:
+    this unit's change doesn't start or stop the compressor)."""
+    if urgent or mode_change or prev is None or (settings.min_run_shared and others_running):
         return cmd, None
     fam = lambda m: None if m in (None, "off") else ("cool" if m == "cool" else "heat")  # "auto" acts as heat here
     prev_on, new_on = fam(prev.mode) is not None, fam(cmd.mode) is not None

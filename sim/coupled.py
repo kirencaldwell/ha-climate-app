@@ -117,6 +117,7 @@ class CoupledSim:
         self.room_step, self.unit_step, self.noise = room_step, unit_step, noise
         self.rng = random.Random(seed)
         self.starts = 0
+        self.door_fn = None  # now -> {room id: how open its door is, 0..1}; None: every door counted open
         self.comp_min = 0  # minutes the compressor has been running (for rooms with a start-up pulse)
         self.energy = 0.0  # full-output unit-hours
         self.commands = 0
@@ -193,7 +194,8 @@ class CoupledSim:
                     self.dval[rid] = mu + a * (self.dval.get(rid, mu) - mu) + sig * math.sqrt(1 - a * a) * self.rng.gauss(0, 1)
                 offs = dict(self.dval)
             d = hm.derivative(self.m, self.temps, self.weather.outdoor(self.now), self.weather.sun(self.now), self.effect,
-                              leaks, pulse=pulse, offsets=offs, after=self.since or None)
+                              leaks, pulse=pulse, offsets=offs, after=self.since or None,
+                              doors=self.door_fn(self.now) if self.door_fn else None)
             self.since = {u: (0.0 if self.output[u] > 1e-9 else (None if self.since.get(u) is None else self.since[u] + 1 / 60))
                           for u in self.m.units}
             for rid, v in d.items():
