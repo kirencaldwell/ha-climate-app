@@ -140,6 +140,8 @@ class Manager:
         self.track_store = Store(hass, 1, f"{DOMAIN}_tracking")
         self.hist5: deque = deque()  # compact 5-minute samples for the Model page's charts (mpc.compact)
         self.backtest: dict = None  # {"fitted", "split", "points": {room: {"60"/"120": [[iso, F]]}}}
+        self.external: dict = None   # the mini PC planner's last plan: {"received", "at", "decisions", "reason", "house"}
+        self.external_src: dict = {}  # unit id -> "external" | "green": who decided it last (to log changes once)
         self.forecast: dict = None  # {"at", "entity", "points": [(datetime, F, cloud %)]}: hourly, for planning
         self.irr: dict = None  # {"at", "points": [(datetime, ghi, dni, dhi)]}: HRRR sunshine, 15-min (async_update_sun)
         self._forecast_logged = None
@@ -745,6 +747,32 @@ class Manager:
             return settings.drive_kp
         return core.drive_gain(eff, settings)
 
+    def _external_decision(self, unit_id: str, now, settings):
+        """(decision, reason) from the mini PC planner for a unit in settings.external_units, if its last plan is fresh and
+        for the house's mode; else None (the Green's own planner decides). Logged once per change of source."""
+        if unit_id not in {x.strip() for x in (settings.external_units or "").split(",") if x.strip()}:
+            self.external_src.pop(unit_id, None)
+            return None
+        x = self.external
+        d = (x or {}).get("decisions", {}).get(unit_id)
+        why = None
+        if x is None or d is None:
+            why = "no plan from the mini PC planner yet"
+        elif core.elapsed(now, x["received"]) > settings.external_stale_s:
+            why = f"the mini PC planner's last plan is {core.elapsed(now, x['received']) / 60:.0f} min old"
+        elif not (d.get("sleep") or d.get("mode") in ("off", self.shadow.house.mode)):
+            why = f"the mini PC planner's mode {d.get('mode')} isn't the house's {self.shadow.house.mode}"
+        src = "green" if why else "external"
+        if self.external_src.get(unit_id) != src:
+            if why:
+                _LOGGER.warning("%s: the Green's own planner decides (%s)", unit_id, why)
+            else:
+                _LOGGER.info("%s: the mini PC planner decides", unit_id)
+            self.external_src[unit_id] = src
+        if why:
+            return None
+        return dict(d), "external: " + str(x.get("reason") or "")
+
     def control(self, unit_id: str) -> str:
         ud = next((u for u in self.data["units"] if u["id"] == unit_id), {})
         return ud.get("control", THERMOSTAT)
@@ -1021,6 +1049,9 @@ class Manager:
                 d = self.shadow.decision.get(u.id) or {}
                 reason = "model: " + ((self.shadow.live_reason if settings.model_planner == "joint" else None)
                                       or (self.shadow.plan.reason if self.shadow.plan else ""))
+                xd = self._external_decision(u.id, now, settings)
+                if xd is not None:
+                    d, reason = xd
                 cur_ = self.hass.states.get(u.entity)
                 held_fan = core.fan_hold_map(settings).get(u.id)
                 if (held_fan and cur_ is not None and cur_.state not in BAD_STATES and cur_.attributes.get("fan_mode") != held_fan
@@ -1310,7 +1341,7 @@ class Manager:
                                   "action": a.get("hvac_action"), "fan": a.get("fan_mode"), "vane": self._vane(u.entity), "temp": num(self._unit_temp(u.entity)),
                                   "cmd": cmd.mode if cmd else None, "cmd_sp": cmd.setpoint if cmd else None,
                                   "cmd_fan": cmd.fan if cmd else None,
-                                  "why": cmd.reason if cmd else None}
+                                  "why": cmd.reason if cmd else None, "src": self.external_src.get(u.id)}
             pw, fq = self._unit_power_freq(u.entity)   # also in "extra"; per unit here so training needn't know the sensor names
             row["units"][u.id].update(power=pw, freq=fq)
             extra_ids |= self._unit_sensors(u.entity)
@@ -2055,6 +2086,40 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
         await mgr.async_tick()
         connection.send_result(msg["id"], mgr.snapshot())
 
+    @websocket_api.websocket_command({"type": f"{DOMAIN}/external_plan", vol.Required("decisions"): dict,
+                                      vol.Optional("at"): str, vol.Optional("reason"): str, vol.Optional("house"): str})
+    @websocket_api.async_response
+    async def ws_external_plan(hass, connection, msg):
+        ok = {"mode", "setpoint", "fan", "run", "hvac", "sleep"}
+        dec = {}
+        for uid, d in msg["decisions"].items():
+            if not isinstance(d, dict) or not set(d) <= ok or d.get("mode") not in ("heat", "cool", "off"):
+                connection.send_error(msg["id"], "invalid", f"bad decision for {uid}")
+                return
+            sp = d.get("setpoint")
+            if sp is not None and not (isinstance(sp, (int, float)) and 50 <= sp <= 90):
+                connection.send_error(msg["id"], "invalid", f"setpoint out of range for {uid}")
+                return
+            dec[uid] = d
+        mgr.external = {"received": dt_util.now(), "at": msg.get("at"), "decisions": dec, "reason": msg.get("reason"),
+                        "house": msg.get("house")}
+        connection.send_result(msg["id"], {"ok": True, "units": sorted(dec)})
+
+    @websocket_api.websocket_command({"type": f"{DOMAIN}/planner_inputs"})
+    @websocket_api.async_response
+    async def ws_planner_inputs(hass, connection, msg):
+        """What the Green's planner plans on that its log rows don't carry: the hourly forecast, the 15-min sunshine
+        estimate, and the joint planner's last plan and due changes (for a planner elsewhere to start from)."""
+        iso = lambda t: t.isoformat()
+        f, irr, jp = mgr.forecast, mgr.irr, mgr.shadow.joint
+        prev = getattr(jp, "prev", None)
+        connection.send_result(msg["id"], {
+            "forecast": None if f is None else {"at": iso(f["at"]), "points": [[iso(t), v, c] for t, v, c in f["points"]]},
+            "irr": None if irr is None else {"at": iso(irr["at"]), "points": [[iso(t), *a] for t, *a in irr["points"]]},
+            "prev": None if not prev else {"at": iso(prev[0]), "mode": prev[1], "pattern": prev[2]},
+            "due": {u: [lab, iso(t)] for u, (lab, t) in (getattr(jp, "due", None) or {}).items()},
+            "house": mgr.shadow.jhouse.mode, "house_since": iso(mgr.shadow.jhouse.since) if mgr.shadow.jhouse.since else None})
+
     @websocket_api.websocket_command({"type": f"{DOMAIN}/model"})
     @websocket_api.async_response
     async def ws_model(hass, connection, msg):
@@ -2085,7 +2150,7 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
         hass.async_create_task(mgr.async_fit())
         connection.send_result(msg["id"], {"started": True})
 
-    for fn in (ws_get, ws_set_room, ws_set_control, ws_set_settings, ws_log_client, ws_model, ws_model_history, ws_room_history, ws_opening_save, ws_rename, ws_opening_confirm, ws_opening_delete, ws_metrics, ws_note_add, ws_note_remove, ws_overlay_place, ws_overlay_unplace, ws_fit_model, ws_reload_ml, ws_opening_link,
+    for fn in (ws_get, ws_set_room, ws_set_control, ws_set_settings, ws_log_client, ws_model, ws_model_history, ws_room_history, ws_opening_save, ws_rename, ws_opening_confirm, ws_opening_delete, ws_metrics, ws_note_add, ws_note_remove, ws_overlay_place, ws_overlay_unplace, ws_fit_model, ws_reload_ml, ws_opening_link, ws_external_plan, ws_planner_inputs,
                ws_experiment_start, ws_experiment_stop):
         websocket_api.async_register_command(hass, fn)
 

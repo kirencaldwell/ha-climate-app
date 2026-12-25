@@ -164,6 +164,11 @@ class Settings:
     joint_tail_min: int = 0   # JointSettings.tail_min: after the horizon, roll on this long (costed, not shown); 0 = off
     joint_tail_policy: str = "target"   # JointSettings.tail_policy
     joint_commit_cost: float = 0.0   # JointSettings.commit_cost: fee for still putting off a scheduled change once it is due
+    # The planner on the mini PC (tools/planner_service.py): units listed here take its decisions (room_climate/external_plan)
+    # while its last plan is under external_stale_s old; otherwise (or if it's never sent one) the Green's own planner,
+    # which keeps running, decides as before. The cycling guard applies to both. "" = the Green plans every unit.
+    external_units: str = ""
+    external_stale_s: int = 900
     min_off_min: float = 10.0   # once it stops, nothing we send may start it for this long
     max_starts_h: int = 3       # and nothing we send may start it a 4th time within an hour
     dont_care_floor: float = 55.0    # the hard limits for a room at weight 0 ("don't care"): only protect the house

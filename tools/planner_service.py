@@ -1,5 +1,5 @@
-"""The joint planner as a service on the mini PC, in shadow: it follows the Green's minute log, runs the same planner code
-(mpc.ShadowPlanner) on the same inputs, and records its plan next to the live one. It sends nothing to Home Assistant.
+"""The joint planner as a service on the mini PC: it follows the Green's minute log, runs the same planner code
+(mpc.ShadowPlanner) on the same inputs, and records its plan next to the live one.
 
     ~/room-climate-watch/venv/bin/python tools/planner_service.py [--out DIR] [--once]
 
@@ -10,8 +10,12 @@ Inputs, all read-only:
     (.storage/room_climate_tracking: observer corrections and recent readings), so the two start from the same place;
   - rooms, units, settings and openings from room_climate/get (websocket, every 5 min);
   - the hourly outdoor forecast the Green logs in its rows (row["forecast"]).
-Sun ahead: the Green's 15-min irradiance forecast isn't logged, so the latest logged irradiance is held (scaled by the
-sun's elevation): daytime plans can differ from live for that reason alone.
+Sun and forecast ahead: the Green's own (room_climate/planner_inputs, v0.51.0+); on an older Green, the latest logged
+irradiance is held. At start it also takes the live planner's last plan and due changes, so the fees match.
+
+Sending: only for units listed in the setting external_units, room_climate/external_plan after each plan. The Green uses
+those decisions while they're fresh (external_stale_s) and falls back on its own planner otherwise; its cycling guard
+applies either way. With external_units empty the service is a pure shadow.
 
 Output: <out>/YYYY-MM-DD.jsonl, one line per plan: {"t", "ms", "svc": {run, next, cost, house}, "live": {...}, "agree"}.
 """
@@ -44,7 +48,10 @@ def ssh(cmd: str, timeout=60) -> str:
 
 def ws(msg: dict):
     import comfort_fix as cf   # the websocket helper (reads the token itself; it's never printed)
-    r = cf.call(msg)
+    try:
+        r = cf.call(msg)
+    except SystemExit as e:   # comfort_fix exits on an error reply: make it an exception the caller can handle
+        raise RuntimeError(f"{msg.get('type')} failed") from e
     return r[0] if isinstance(r, list) else r
 
 
@@ -77,6 +84,8 @@ class Service:
         self.forecast = None   # (fetched at, [(t, F)])
         self.sun_now = None    # (elev, az, ghi, dni, dhi) from the latest row
         self.lat = self.lon = None
+        self.inputs, self.inputs_at, self.irr = None, 0.0, None
+        self.sent_at = None
 
     # --- inputs ---
     def refresh_config(self, force=False):
@@ -87,6 +96,44 @@ class Service:
         if self.lat is None:
             c = ws({"type": "get_config"})
             self.lat, self.lon = c.get("latitude"), c.get("longitude")
+
+    def refresh_inputs(self, force=False):
+        """The Green's hourly forecast and 15-min sunshine estimate (room_climate/planner_inputs, v0.51.0+)."""
+        if not force and time.time() - self.inputs_at < 300:
+            return
+        self.inputs_at = time.time()
+        try:
+            d = ws({"type": "room_climate/planner_inputs"})
+        except Exception as e:  # noqa: BLE001 - an older Green: keep the logged forecast and held sun
+            self.inputs = None
+            return
+        p = datetime.fromisoformat
+        self.inputs = d
+        if d.get("forecast"):
+            self.forecast = (p(d["forecast"]["at"]), [(p(x[0]), x[1]) for x in d["forecast"]["points"] if x[1] is not None])
+        self.irr = None if not d.get("irr") else (p(d["irr"]["at"]), [(p(x[0]), *x[1:]) for x in d["irr"]["points"]])
+        return d
+
+    def seed_prev(self):
+        """Start from the live planner's last plan and its due changes, so the hold and commitment fees match."""
+        d = self.inputs or {}
+        p = datetime.fromisoformat
+        if d.get("prev"):
+            self.sh.joint.prev = (p(d["prev"]["at"]), d["prev"]["mode"], d["prev"]["pattern"])
+        self.sh.joint.due = {u: (lab, p(t)) for u, (lab, t) in (d.get("due") or {}).items()}
+        if d.get("house") in ("heat", "cool", "off"):
+            self.sh.jhouse = core.HouseState(d["house"], p(d["house_since"]) if d.get("house_since") else None)
+
+    def irradiance_at(self, t):
+        f = self.irr
+        if f is None or datetime.now().astimezone() - f[0] > timedelta(hours=1):
+            return None
+        pts = f[1]
+        for (ta, *a), (tb, *b) in zip(pts, pts[1:]):
+            if ta <= t <= tb:
+                w = (t - ta).total_seconds() / max(1.0, (tb - ta).total_seconds())
+                return tuple(x + (y - x) * w for x, y in zip(a, b))
+        return None
 
     def refresh_model(self):
         sig = ssh(f"stat -c %Y {MODEL}").strip()
@@ -125,6 +172,9 @@ class Service:
         lat, lon, sv = self.lat, self.lon, self.sun_now
 
         def sun_at(t):
+            irr = self.irradiance_at(t)
+            if irr is not None and lat is not None:   # as the Green does it
+                return hm.sun_from_irradiance(hm.sun_elevation(t, lat, lon), hm.sun_azimuth(t, lat, lon), *irr)
             if sv is None or lat is None:
                 return hm.as_sun(0.0)
             elev0, _, ghi, dni, dhi = sv
@@ -176,6 +226,18 @@ class Service:
                "live": {k: live.get(k) for k in ("house", "cost", "run", "next")}}
         if jf is not None and live.get("run"):
             rec["agree"] = {u: jf["run"].get(u) == live["run"].get(u) for u in live["run"]}
+        ext = [x.strip() for x in (st.external_units or "").split(",") if x.strip()]
+        dec = {u: {k: v for k, v in (self.sh.decision.get(u) or {}).items() if k in ("mode", "setpoint", "fan", "run", "hvac", "sleep")}
+               for u in ext}
+        dec = {u: d for u, d in dec.items() if d.get("mode") in ("heat", "cool", "off")}
+        if dec and self.sh.jerror is None and jf is not None:
+            try:
+                ws({"type": "room_climate/external_plan", "decisions": dec, "at": t.isoformat(), "house": jf["house"],
+                    "reason": (self.sh.live_reason or "") + " [mini PC]"})
+                rec["sent"] = dec
+                self.sent_at = time.time()
+            except Exception as e:  # noqa: BLE001 - the Green falls back on its own plan once ours is stale
+                rec["send_error"] = f"{type(e).__name__}: {e}"
         with open(os.path.join(self.out_dir, t.strftime("%Y-%m-%d") + ".jsonl"), "a") as f:
             f.write(json.dumps(rec) + "\n")
         return rec
@@ -199,6 +261,7 @@ class Service:
             try:
                 self.refresh_config()
                 self.refresh_model()
+                self.refresh_inputs()
                 for t, r in self.new_rows():
                     rec = self.feed(t, r)
                     self.last_t = t
@@ -221,7 +284,9 @@ def main():
     svc.refresh_config(force=True)
     svc.refresh_model()
     svc.load_state()
+    svc.refresh_inputs(force=True)
     svc.warm_up()
+    svc.seed_prev()
     svc.loop(once=a.once)
 
 
